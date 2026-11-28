@@ -92,7 +92,9 @@ check after the read agree), and the Socket.IO polling POST reads at most 1,000,
 the `maxPayload` its handshake names. After the bearer, `/push` reads at most 12,583,040
 bytes (a send's 12 MiB and 128 bytes for the `sender` it adds), `/session/attest` 16 KiB
 (the hub's verify body) and `/broadcast` 1,049,600 bytes (the largest event payload a
-subscriber accepts, 1 MiB, and 1 KiB for the broadcast's own fields). Each door keeps a
+subscriber accepts, 1 MiB, and 1 KiB for the broadcast's own fields). The `/broadcast`
+figure counts the bytes of the request as the producer sends it, so a producer whose JSON
+encoder adds whitespace or escapes characters counts those bytes too. Each door keeps a
 separate count of the bodies it is reading at once: 24 MiB for the BRC-31 layer, 12 MiB
 for the session lane, 4 MiB for the polling POST (four polls at its figure), 12,583,040
 bytes for the bearer-gated routes. The sum of these read totals is 52 MiB and 128 bytes

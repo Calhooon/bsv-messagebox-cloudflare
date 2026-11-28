@@ -161,6 +161,9 @@ pub const BROADCAST_ENVELOPE_ROOM_BYTES: u64 = 1024;
 /// per subscriber with up to `BROADCAST_FANOUT_CONCURRENCY` (32) pushes in
 /// flight, each push carrying its own serialized copy of the body, so at
 /// this figure the fan-out holds up to 32 x 1,049,600 bytes of them in flight.
+/// The figure counts the bytes of the request as the producer sends it, so a
+/// producer whose JSON encoder adds whitespace or escapes characters counts
+/// those bytes too.
 pub const BROADCAST_BODY_BYTES: u64 =
     SUBSCRIBER_EVENT_PAYLOAD_BYTES + BROADCAST_ENVELOPE_ROOM_BYTES;
 
