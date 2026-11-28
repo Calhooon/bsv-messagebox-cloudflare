@@ -1149,10 +1149,11 @@ pub fn state_key(key: &str) -> String {
     format!("door-state/{}", key)
 }
 
-/// The state's layout: `RMBD2` since 0.4.4, a phase in place of 0.4.3's
-/// rooting flag. A state of 0.4.3's (`RMBD1`) is no state, and its reading
-/// starts over.
-const STATE_MAGIC: &[u8; 5] = b"RMBD2";
+/// The state's magic: `RMBD3` since 0.8.11, the release on bsv-rs 0.8.15.
+/// The layout behind it is the one `RMBD2` named from 0.4.4 to 0.8.10: a
+/// phase in place of 0.4.3's rooting flag. A state saved under another magic
+/// (`RMBD2`, or 0.4.3's `RMBD1`) is no state, and its reading starts over.
+const STATE_MAGIC: &[u8; 5] = b"RMBD3";
 
 /// Where a reading at rest is (0.4.4, bsv-low #591 H1): the structure, then
 /// (for a payment whose output pays) the scripts, then the roots.
@@ -2321,6 +2322,56 @@ pub(crate) mod tests {
         let verdict = inline(&bytes, &headers).await;
         assert_eq!(verdict.word, PaymentVerdict::Verified { satoshis: FEE });
         assert_eq!(whole(&store, &headers).await, AtRest::Done(verdict));
+        assert_eq!(store.state(KEY), None, "a verdict leaves no state");
+    }
+
+    /// The state's magic is `RMBD3` since 0.8.11. A door state saved by the
+    /// relay from 0.4.4 to 0.8.10 carries `RMBD2` before the same layout, so
+    /// it is no state on 0.8.11: the next pass reads the object from its
+    /// start, saves its own state, and the reading comes to the whole
+    /// reading's verdict.
+    #[tokio::test]
+    async fn a_state_saved_under_the_previous_magic_is_no_state_and_the_reading_starts_over() {
+        let (bytes, root) = chain(30);
+        let headers = Roots::of(&[(HEIGHT, root)]);
+        let store = MemStore::with(KEY, &bytes);
+        // Chunks smaller than an element, so every pass pauses an element on.
+        store.chunk.set(40);
+        // Pass by pass through the structure, and two elements into the
+        // scripts' reading.
+        let (mut phase, mut elements) = (Phase::Structure, 0);
+        while (phase, elements) != (Phase::Scripts, 2) {
+            let AtRest::Pending(paused) = pass(&store, &headers, usize::MAX).await else {
+                panic!("a pause");
+            };
+            (phase, elements) = (paused.phase, paused.elements);
+        }
+        let saved = store.state(KEY).expect("a pause saves its state");
+        assert!(saved.starts_with(b"RMBD3"), "the door's magic");
+        let rest = Rest::from_binary(&saved).expect("the door's own state");
+        assert_eq!(rest.phase, Phase::Scripts);
+        // The same state under the previous magic: every byte after it is
+        // the one the door saved.
+        let mut old = saved.clone();
+        old[..STATE_MAGIC.len()].copy_from_slice(b"RMBD2");
+        assert_eq!(Rest::from_binary(&old), None);
+        store.states.borrow_mut().insert(state_key(KEY), old);
+        let opened = store.opened.borrow().len();
+        let AtRest::Pending(first) = pass(&store, &headers, usize::MAX).await else {
+            panic!("a pause");
+        };
+        assert_eq!(
+            (first.phase, first.elements),
+            (Phase::Structure, 1),
+            "read from the start"
+        );
+        assert_eq!(store.opened.borrow()[opened], 0, "opened at its first byte");
+        // The pause saved the door's own state over the old one.
+        let saved = store.state(KEY).expect("a pause saves its state");
+        assert!(saved.starts_with(STATE_MAGIC));
+        let (verdict, _) = passes(&store, &headers, usize::MAX).await;
+        assert_eq!(verdict, inline(&bytes, &headers).await);
+        assert_eq!(verdict.word, PaymentVerdict::Verified { satoshis: FEE });
         assert_eq!(store.state(KEY), None, "a verdict leaves no state");
     }
 
