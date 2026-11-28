@@ -13,6 +13,7 @@ bsv-rs's floor moves from `0.8.14` to `0.8.15`. The requirement keeps its form (
 - **What moved.** `Cargo.toml`: `bsv-rs = "0.8.15"`. `Cargo.lock` moves bsv-rs (its version and its checksum) and this crate's own version; nothing else. The version guard (`tests/middleware_version_guard.rs`) asserts the lock's one bsv-rs at `0.8.15`. The load generator (`tests/load_gen`) asks `bsv-rs = "0.8.15"` in its manifest, and its own lock moves bsv-rs from `0.8.14` to `0.8.15` and nothing else.
 - **The advisories it takes.** bsv-rs 0.8.15 is the patched version of six published advisories: GHSA-f2rq-878r-pgxv, GHSA-jx5m-j63r-7fgw, GHSA-pfv3-7r7f-mhgh, GHSA-jjhc-7hvh-c3hm, GHSA-mp9c-g2q9-q3qw and GHSA-jgrp-wvcx-vxf3.
 - **The payment door's saved state.** The payment door's saved state carries a new magic: a state saved by an earlier build is no state, and its reading starts over.
+- **The payment figure.** The payment figure (`[limits] payment_bytes`, 614,400 bytes by default) was read again at this pin and stays as it is. The README, `/api-docs` and the doc comment of `payments::DEFAULT_PAYMENT_BUDGET_BYTES` now say of it: "The figure is provisional: it is read again at each bsv-rs pin of this crate and raised to the door's natural figure when a pin allows it."
 
 ## [0.8.10] - 2026-11-28
 

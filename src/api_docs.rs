@@ -730,7 +730,7 @@ fn payment_size_response() -> Value {
     let budget = crate::payments::payment_budget_bytes();
     let (payment_size, _) = crate::payments::payment_size_refusal(Some(budget + 1));
     json!({
-        "description": format!("Not judged: the payment's bytes (its BEEF as bytes, inline in any shape of `payment.tx`, or uploaded and named by `payment.beefR2Key`) are over this host's bound of {budget} bytes (`[limits] payment_bytes`): ERR_PAYMENT_SIZE, with `budget` (the bound), `size` (the payment's bytes), `resource` `Size` and a one-sentence `description`. Measured from the encoding's length or the object's stored length, before any of the payment is parsed, verified or settled. A bound of this host, not a rule of the chain, and no verdict on the payment: pay with other coins. The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then. A send whose first message id is already stored answers 400 ERR_DUPLICATE_MESSAGE instead. Also ERR_BODY_TOO_LARGE: the request body is over the relay's bound for one request ({body} bytes; answered before the body is read where its declared length is over the bound, before the caller is authenticated, so that answer carries no BRC-104 signature), or a payment a box keeps unjudged is over its row's bound.", body = crate::validation::SEND_BODY_BYTES),
+        "description": format!("Not judged: the payment's bytes (its BEEF as bytes, inline in any shape of `payment.tx`, or uploaded and named by `payment.beefR2Key`) are over this host's bound of {budget} bytes (`[limits] payment_bytes`): ERR_PAYMENT_SIZE, with `budget` (the bound), `size` (the payment's bytes), `resource` `Size` and a one-sentence `description`. Measured from the encoding's length or the object's stored length, before any of the payment is parsed, verified or settled. A bound of this host, not a rule of the chain, and no verdict on the payment: pay with other coins. The figure is provisional: it is read again at each bsv-rs pin of this crate and raised to the door's natural figure when a pin allows it. A send whose first message id is already stored answers 400 ERR_DUPLICATE_MESSAGE instead. Also ERR_BODY_TOO_LARGE: the request body is over the relay's bound for one request ({body} bytes; answered before the body is read where its declared length is over the bound, before the caller is authenticated, so that answer carries no BRC-104 signature), or a payment a box keeps unjudged is over its row's bound.", body = crate::validation::SEND_BODY_BYTES),
         "content": { "application/json": {
             "schema": {
                 "allOf": [
@@ -1403,7 +1403,7 @@ mod tests {
         assert_eq!(example["budget"], budget);
         let said = r["description"].as_str().unwrap();
         assert!(said.contains(&format!("{budget} bytes")), "{said}");
-        assert!(said.contains("The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then."));
+        assert!(said.contains("The figure is provisional: it is read again at each bsv-rs pin of this crate and raised to the door's natural figure when a pin allows it."));
         for text in [
             spec["info"]["description"].as_str().unwrap(),
             spec["paths"]["/beef/upload-url"]["post"]["description"]
