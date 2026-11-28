@@ -14,7 +14,7 @@ name = "load_gen"
 path = "src/main.rs"
 
 [dependencies]
-bsv-rs = { version = "0.8.1", features = ["auth", "wallet", "http", "primitives"] }
+bsv-rs = { version = "0.8.15", features = ["auth", "wallet", "http", "primitives"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
 tokio-tungstenite = { version = "0.21", features = ["native-tls"] }
 futures-util = "0.3"
