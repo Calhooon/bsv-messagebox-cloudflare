@@ -41,8 +41,9 @@ pub const SEND_BODY_BYTES: usize = 12 * 1024 * 1024;
 /// length where it is known (the body read, or a declared `Content-Length`);
 /// where the read stopped at the bound the length is not known, and the
 /// description says "more than" the bound. The relay's own check after the
-/// read (`read_send_body`) and the BRC-31 layer's refusal before it
-/// (`body_bounds::layer_refusal_answer`) both answer with this.
+/// read (`read_send_body`) and, on `/sendMessage`, the BRC-31 layer's
+/// refusal before it (`body_bounds::layer_refusal_answer`) both answer with
+/// this.
 pub fn body_too_large(size: Option<u64>) -> ValErr {
     let description = match size {
         Some(size) => format!(
@@ -50,6 +51,24 @@ pub fn body_too_large(size: Option<u64>) -> ValErr {
         ),
         None => format!(
             "The send is more than {SEND_BODY_BYTES} bytes and the relay reads at most {SEND_BODY_BYTES} in one request."
+        ),
+    };
+    err(413, "ERR_BODY_TOO_LARGE", &description)
+}
+
+/// The relay's answer to a body over `SEND_BODY_BYTES` on an authenticated
+/// route other than `/sendMessage`: 413 `ERR_BODY_TOO_LARGE`,
+/// `{status, code, description}` as [`body_too_large`], the description
+/// naming the request's body and the figure. `size` is the body's length
+/// where it is known; where the read stopped at the bound the description
+/// says "more than" the bound.
+pub fn request_too_large(size: Option<u64>) -> ValErr {
+    let description = match size {
+        Some(size) => format!(
+            "The request's body is {size} bytes and the relay reads at most {SEND_BODY_BYTES} in one request."
+        ),
+        None => format!(
+            "The request's body is more than {SEND_BODY_BYTES} bytes and the relay reads at most {SEND_BODY_BYTES} in one request."
         ),
     };
     err(413, "ERR_BODY_TOO_LARGE", &description)

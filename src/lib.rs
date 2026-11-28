@@ -785,6 +785,7 @@ async fn session_lane_auth(
         .flatten()
         .unwrap_or_default();
     let method = req.method();
+    let route = req.path();
     let path_and_query = match req.url() {
         Ok(u) => match u.query() {
             Some(q) if !q.is_empty() => format!("{}?{}", u.path(), q),
@@ -824,7 +825,7 @@ async fn session_lane_auth(
                 path_and_query,
                 refusal.log_line()
             );
-            return Some(Err(session_lane_body_refusal(&refusal)));
+            return Some(Err(session_lane_body_refusal(&route, &refusal)));
         }
         Err(e) => {
             console_log!("TRACE_SESSION http malformed body: {e}");
@@ -917,12 +918,15 @@ async fn session_lane_auth(
     }))
 }
 
-/// The lane's answer to a body it did not read: the relay's own 413
-/// `ERR_BODY_TOO_LARGE`, or the 503 `ERR_AUTH_BODIES_FULL` (with
+/// The lane's answer to a body it did not read on the route at `route`: the
+/// relay's own 413 `ERR_BODY_TOO_LARGE`, or the 503 `ERR_AUTH_BODIES_FULL` (with
 /// `Retry-After`) and 408 `ERR_AUTH_BODY_TIMEOUT` the BRC-31 door answers
 /// (`body_bounds::lane_refusal_answer`), with CORS and the lane's headers.
-fn session_lane_body_refusal(refusal: &bsv_middleware_cloudflare::BodyRefusal) -> Response {
-    let (body, status, retry_after) = crate::body_bounds::lane_refusal_answer(refusal);
+fn session_lane_body_refusal(
+    route: &str,
+    refusal: &bsv_middleware_cloudflare::BodyRefusal,
+) -> Response {
+    let (body, status, retry_after) = crate::body_bounds::lane_refusal_answer(route, refusal);
     match Response::from_json(&body) {
         Ok(r) => {
             let r = with_session_lane_cors(add_cors_headers(r.with_status(status)));
@@ -1656,8 +1660,8 @@ async fn route_websocket_upgrade(
 /// the relay's figures (`body_bounds::auth_body_bounds()`: at most
 /// `validation::SEND_BODY_BYTES` of one request, `AUTH_HELD_BODY_BYTES` held
 /// at once, the default deadline). The layer's 413 `ERR_AUTH_BODY_TOO_LARGE`
-/// is answered as the relay's own 413 `ERR_BODY_TOO_LARGE`
-/// (`body_bounds::layer_refusal_answer`), unsigned and with the CORS headers,
+/// is answered as the relay's own 413 `ERR_BODY_TOO_LARGE` for the request's
+/// route (`body_bounds::layer_refusal_answer`), unsigned and with the CORS headers,
 /// as no caller is authenticated yet; every other answer of the layer (its 503
 /// `ERR_AUTH_BODIES_FULL` with `Retry-After`, its 408 `ERR_AUTH_BODY_TIMEOUT`,
 /// its 401) goes to the sender unchanged.
@@ -1666,6 +1670,7 @@ async fn relay_auth(
     env: &Env,
     auth_options: &AuthMiddlewareOptions,
 ) -> Result<AuthResult> {
+    let route = req.path();
     let auth_result = process_auth_do_with_body_bounds(
         req,
         env,
@@ -1682,7 +1687,7 @@ async fn relay_auth(
                 .json()
                 .await
                 .unwrap_or(serde_json::Value::Null);
-            match body_bounds::layer_refusal_answer(413, &layer) {
+            match body_bounds::layer_refusal_answer(&route, 413, &layer) {
                 Some((body, status)) => Ok(AuthResult::Response(add_cors_headers(
                     Response::from_json(&body)?.with_status(status),
                 ))),
@@ -1790,8 +1795,8 @@ async fn route_socketio_request(mut req: Request, env: &Env, ctx: &Context) -> R
         match req.method() {
             Method::Post => {
                 // The batch is read within `body_bounds::POLLING_POST_BODY_BYTES`
-                // (the handshake's `maxPayload`), counted in the relay's total
-                // before a caller is known, within the default deadline.
+                // (the handshake's `maxPayload`), counted in the polling POST's
+                // own total, within the default deadline.
                 let content_length = req.headers().get("content-length").ok().flatten();
                 let read = crate::body_bounds::read_polling_post_body(
                     content_length.as_deref(),
@@ -2505,7 +2510,7 @@ mod push_route_tests {
             1
         );
         assert_eq!(code.matches("relay_auth(req,env,auth_options)").count(), 1);
-        assert!(code.contains("body_bounds::layer_refusal_answer(413,&layer)"));
+        assert!(code.contains("body_bounds::layer_refusal_answer(&route,413,&layer)"));
     }
 
     /// `/push`, `/session/attest` and `/broadcast` check the bearer before
@@ -2591,7 +2596,7 @@ mod push_route_tests {
         let lane = &src[start..end];
         assert!(!lane.contains("req.bytes()"));
         assert!(lane.contains("crate::body_bounds::read_session_lane_body("));
-        assert!(lane.contains("returnSome(Err(session_lane_body_refusal(&refusal)));"));
+        assert!(lane.contains("returnSome(Err(session_lane_body_refusal(&route,&refusal)));"));
         let read = lane.find("read_session_lane_body(").unwrap();
         let ask = lane.find("/internal/session-verify").unwrap();
         assert!(read < ask, "the body is bounded before the hub is asked");
