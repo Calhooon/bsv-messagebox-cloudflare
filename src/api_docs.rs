@@ -22,7 +22,7 @@ fn info() -> Value {
     let budget = crate::payments::payment_budget_bytes();
     json!({
         "title": "rust-message-box",
-        "description": format!("BSV message box service — authenticated message delivery with permissions, payments, and device registration. All authenticated endpoints use BRC-31 mutual authentication. For a payment within this host's bound this server is byte-for-byte compatible with the TS `message-box-server` and Go `go-messagebox-server` reference implementations, and it exposes an opt-in Rust-only R2 upload of a payment's BEEF (see `POST /beef/upload-url`). This host reads at most {budget} bytes of a payment, inline or uploaded (`[limits] payment_bytes`); `/sendMessage` answers a larger payment 413 `ERR_PAYMENT_SIZE`: a bound of this host, not a rule of the chain, and no verdict on the payment.\n\nIn addition to the HTTP routes documented here, the service exposes a WebSocket endpoint at `GET /ws` (Upgrade: websocket) that mirrors the TS `@bsv/authsocket` event surface (`joinRoom`, `leaveRoom`, `sendMessage`, etc.) on a per-identity hibernatable Cloudflare Durable Object. WebSocket APIs are out of OpenAPI 3.0 scope — OpenAPI does not model WS event channels — so they are intentionally not included in this spec. See the project README's \"WebSocket\" section for the event envelope and parity boundary; AsyncAPI would be the appropriate spec format if a machine-readable description is needed in the future."),
+        "description": format!("BSV message box service — authenticated message delivery with permissions, payments, and device registration. All authenticated endpoints use BRC-31 mutual authentication. It is a BSV message box server: each route below lists its answers and figures, and it exposes an opt-in R2 upload of a payment's BEEF (see `POST /beef/upload-url`). This host reads at most {budget} bytes of a payment, inline or uploaded (`[limits] payment_bytes`); `/sendMessage` answers a larger payment 413 `ERR_PAYMENT_SIZE`: a bound of this host, not a rule of the chain, and no verdict on the payment.\n\nRequest bodies, on every authenticated route (BRC-31 and the session lane): this host reads at most {body} bytes of one request's body (`SEND_BODY_BYTES`) and answers a larger one 413 `ERR_BODY_TOO_LARGE` (on `/sendMessage` the description names the send; on every other route, the request's body), before the body is read where its declared length is over the bound. That answer comes before the caller is authenticated, so it carries no BRC-104 signature; a client that requires signed answers reports it as an unsigned answer, with the status 413 and the code `ERR_BODY_TOO_LARGE` in the answer itself. This host reads at most {held} bytes of bodies at once at the BRC-31 layer ({lane} on the session lane, a count of its own) and answers a body that would pass that 503 `ERR_AUTH_BODIES_FULL` with `Retry-After` (send it again after the seconds named); and it waits at most {secs} seconds for a body to arrive, 408 `ERR_AUTH_BODY_TIMEOUT` past it. These are bounds of this host; each route below lists its 413, 408 and 503.\n\nThe routes outside this description read their bodies within figures of this host too. The bearer-gated producer routes check the bearer first (401 with nothing read) and then read at most {push} bytes of a `POST /push` body (a send's {body} bytes and {push_room} more for the `sender` it adds), {attest} of a `POST /session/attest` body and {bcast} of a `POST /broadcast` body (the largest event payload a subscriber accepts, {event} bytes, and {bcast_room} more for the broadcast's own fields), answering a larger one 413 `ERR_BODY_TOO_LARGE` in the shape above, the description naming the route and its figure (`The /broadcast body is {bcast_over} bytes and the relay reads at most {bcast} of it in one request.`); they read at most {bearer} bytes of bodies at once (503 `ERR_AUTH_BODIES_FULL` with `Retry-After` past it) and wait {secs} seconds (408 `ERR_AUTH_BODY_TIMEOUT`). The `/broadcast` figure counts the bytes of the request as the producer sends it, so a producer whose JSON encoder adds whitespace or escapes characters counts those bytes too. The Socket.IO polling POST (`POST /socket.io/?transport=polling&sid=…`) reads at most {poll} bytes of its batch, the `maxPayload` its Engine.IO handshake names, and at most {poll_held} bytes of polling bodies at once, a count of its own; it answers in plain text: 413 over the figure, 503 with `Retry-After` past its total, 408 past {secs} seconds.\n\nIn addition to the HTTP routes documented here, the service exposes a WebSocket endpoint at `GET /ws` (Upgrade: websocket) that serves the authenticated socket events (`joinRoom`, `leaveRoom`, `sendMessage`, etc.) on a per-identity hibernatable Cloudflare Durable Object. WebSocket APIs are out of OpenAPI 3.0 scope — OpenAPI does not model WS event channels — so they are intentionally not included in this spec. The project README's routes table lists `GET /ws`; AsyncAPI would be the appropriate spec format if a machine-readable description is needed in the future.", body = crate::validation::SEND_BODY_BYTES, held = crate::body_bounds::AUTH_HELD_BODY_BYTES, lane = crate::body_bounds::SESSION_LANE_HELD_BODY_BYTES, secs = bsv_middleware_cloudflare::DEFAULT_BODY_DEADLINE.as_secs(), push = crate::body_bounds::PUSH_BODY_BYTES, push_room = crate::body_bounds::PUSH_SENDER_ROOM_BYTES, attest = crate::body_bounds::ATTEST_BODY_BYTES, bcast = crate::body_bounds::BROADCAST_BODY_BYTES, bcast_over = crate::body_bounds::BROADCAST_BODY_BYTES + 1, event = crate::body_bounds::SUBSCRIBER_EVENT_PAYLOAD_BYTES, bcast_room = crate::body_bounds::BROADCAST_ENVELOPE_ROOM_BYTES, bearer = crate::body_bounds::BEARER_HELD_BODY_BYTES, poll = crate::body_bounds::POLLING_POST_BODY_BYTES, poll_held = crate::body_bounds::POLLING_POST_HELD_BODY_BYTES),
         "version": "0.1.0",
         "license": { "name": "Proprietary" }
     })
@@ -484,6 +484,20 @@ fn paths() -> Value {
         "/turn-credentials/revoke".into(),
         path_turn_credentials_revoke(),
     );
+    for operations in m.values_mut() {
+        for operation in operations
+            .as_object_mut()
+            .into_iter()
+            .flat_map(|o| o.values_mut())
+        {
+            if let Some(responses) = operation
+                .get_mut("responses")
+                .and_then(Value::as_object_mut)
+            {
+                add_body_answers(responses);
+            }
+        }
+    }
     Value::Object(m)
 }
 
@@ -716,7 +730,7 @@ fn payment_size_response() -> Value {
     let budget = crate::payments::payment_budget_bytes();
     let (payment_size, _) = crate::payments::payment_size_refusal(Some(budget + 1));
     json!({
-        "description": format!("Not judged: the payment's bytes (its BEEF as bytes, inline in any shape of `payment.tx`, or uploaded and named by `payment.beefR2Key`) are over this host's bound of {budget} bytes (`[limits] payment_bytes`): ERR_PAYMENT_SIZE, with `budget` (the bound), `size` (the payment's bytes), `resource` `Size` and a one-sentence `description`. Measured from the encoding's length or the object's stored length, before any of the payment is parsed, verified or settled. A bound of this host, not a rule of the chain, and no verdict on the payment: pay with other coins. The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then. A send whose first message id is already stored answers 400 ERR_DUPLICATE_MESSAGE instead. Also ERR_BODY_TOO_LARGE: the request body is over the relay's bound for one request, or a payment a box keeps unjudged is over its row's bound."),
+        "description": format!("Not judged: the payment's bytes (its BEEF as bytes, inline in any shape of `payment.tx`, or uploaded and named by `payment.beefR2Key`) are over this host's bound of {budget} bytes (`[limits] payment_bytes`): ERR_PAYMENT_SIZE, with `budget` (the bound), `size` (the payment's bytes), `resource` `Size` and a one-sentence `description`. Measured from the encoding's length or the object's stored length, before any of the payment is parsed, verified or settled. A bound of this host, not a rule of the chain, and no verdict on the payment: pay with other coins. The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then. A send whose first message id is already stored answers 400 ERR_DUPLICATE_MESSAGE instead. Also ERR_BODY_TOO_LARGE: the request body is over the relay's bound for one request ({body} bytes; answered before the body is read where its declared length is over the bound, before the caller is authenticated, so that answer carries no BRC-104 signature), or a payment a box keeps unjudged is over its row's bound.", body = crate::validation::SEND_BODY_BYTES),
         "content": { "application/json": {
             "schema": {
                 "allOf": [
@@ -729,7 +743,8 @@ fn payment_size_response() -> Value {
                 ]
             },
             "examples": {
-                "paymentSize": { "value": payment_size }
+                "paymentSize": { "value": payment_size },
+                "bodyTooLarge": { "value": crate::validation::body_too_large(Some(crate::validation::SEND_BODY_BYTES as u64 + 1)).0 }
             }
         }}
     })
@@ -770,6 +785,7 @@ fn send_message_responses() -> Value {
             }}
         },
         "413": payment_size_response(),
+        "408": body_timeout_response(),
         "429": {
             "description": "The sender's send budget for the window is spent (ERR_SEND_BUDGET, with `windowStart`, `windowSecs`, `retryAt`); or (0.8.1, under `HUB_STORE = \"sql\"`) a recipient's mailbox holds 10,000 unacknowledged rows or 1 GiB of their text (ERR_INBOX_QUOTA_EXCEEDED, the reference's quota refusal, with `resource` (`messages` or `bytes`), `limit`, `held`, `recipient` and `freedBy`). Nothing is stored for that recipient; rows stored for the recipients before it stay, so a resend with the same message ids meets the duplicate answer for those.",
             "content": { "application/json": {
@@ -791,7 +807,99 @@ fn send_message_responses() -> Value {
         "500": {
             "description": "Internal server error; or (0.8.1) the operator's `HUB_STORE` is not `kv`, `sql` or `kv-drain` (ERR_HUB_STORE_INVALID, on every request until it is).",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+        },
+        "503": bodies_full_response()
+    })
+}
+
+/// The 408 of every authenticated route: a body that did not arrive within
+/// the deadline, the BRC-31 layer's and the session lane's answer.
+fn body_timeout_response() -> Value {
+    let secs = bsv_middleware_cloudflare::DEFAULT_BODY_DEADLINE.as_secs();
+    let late = bsv_middleware_cloudflare::BodyRefusal::TimedOut {
+        held: 0,
+        waited_ms: secs * 1000,
+        deadline_ms: secs * 1000,
+    };
+    json!({
+        "description": format!("The request's body did not arrive within {secs} seconds, the longest this host waits for one (ERR_AUTH_BODY_TIMEOUT): a bound of this host. Nothing of the request is done."),
+        "content": { "application/json": {
+            "schema": body_refusal_schema(),
+            "examples": { "bodyTimeout": { "value": late.to_json() } }
+        }}
+    })
+}
+
+/// The words of the 503 `ERR_AUTH_BODIES_FULL`.
+fn bodies_full_text() -> String {
+    format!("This host is reading as many request bodies as it reads at once ({held} bytes at the BRC-31 layer, {lane} on the session lane): ERR_AUTH_BODIES_FULL, with `Retry-After`; send the same request again after the seconds named. A bound of this host, not a fault of the request. Nothing of the request is done.", held = crate::body_bounds::AUTH_HELD_BODY_BYTES, lane = crate::body_bounds::SESSION_LANE_HELD_BODY_BYTES)
+}
+
+/// The 503 `ERR_AUTH_BODIES_FULL` example: the BRC-31 layer's answer.
+fn bodies_full_example() -> Value {
+    bsv_middleware_cloudflare::BodyRefusal::BodiesFull {
+        held: 0,
+        total: crate::body_bounds::AUTH_HELD_BODY_BYTES,
+    }
+    .to_json()
+}
+
+/// The schema of the layer's 408 and 503 bodies.
+fn body_refusal_schema() -> Value {
+    json!({ "type": "object", "properties": { "code": { "type": "string" }, "description": { "type": "string" } } })
+}
+
+/// The 413 of every authenticated route other than `/sendMessage`: a body
+/// over `SEND_BODY_BYTES`, the request's answer (`validation::request_too_large`).
+fn request_too_large_response() -> Value {
+    let body = crate::validation::SEND_BODY_BYTES;
+    json!({
+        "description": format!("The request's body is over this host's bound of {body} bytes for one request: ERR_BODY_TOO_LARGE, `{{status, code, description}}`, the description naming the body's size where it is known. Answered before the body is read where its declared length is over the bound, and the read stops one byte past it. The answer comes before the caller is authenticated, so it carries no BRC-104 signature; a client that requires signed answers reports it as an unsigned answer, with the status 413 and the code ERR_BODY_TOO_LARGE in the answer itself. A bound of this host. Nothing of the request is done."),
+        "content": { "application/json": {
+            "schema": { "$ref": "#/components/schemas/ErrorResponse" },
+            "examples": { "bodyTooLarge": { "value": crate::validation::request_too_large(Some(body as u64 + 1)).0 } }
+        }}
+    })
+}
+
+/// Every authenticated route's body answers: its 413 (where the route lists
+/// none of its own), its 408, and its 503 (`ERR_AUTH_BODIES_FULL` added to a
+/// 503 the route already lists).
+fn add_body_answers(responses: &mut serde_json::Map<String, Value>) {
+    responses
+        .entry("413")
+        .or_insert_with(request_too_large_response);
+    responses.entry("408").or_insert_with(body_timeout_response);
+    match responses.get_mut("503") {
+        None => {
+            responses.insert("503".into(), bodies_full_response());
         }
+        Some(existing) => {
+            let before = existing["description"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            existing["description"] = Value::String(format!("{before} Or: {}", bodies_full_text()));
+            existing["headers"]["Retry-After"] = json!({ "schema": { "type": "integer" }, "description": "Seconds to wait before sending the request again." });
+            let schema = existing["content"]["application/json"]["schema"].take();
+            existing["content"]["application/json"]["schema"] =
+                json!({ "oneOf": [schema, body_refusal_schema()] });
+            existing["content"]["application/json"]["examples"]["bodiesFull"] =
+                json!({ "value": bodies_full_example() });
+        }
+    }
+}
+
+/// The 503 of every authenticated route for a body this host cannot hold
+/// now, the BRC-31 layer's and the session lane's answer.
+fn bodies_full_response() -> Value {
+    json!({
+        "description": bodies_full_text(),
+        "headers": { "Retry-After": { "schema": { "type": "integer" }, "description": "Seconds to wait before sending the request again." } },
+        "content": { "application/json": {
+            "schema": body_refusal_schema(),
+            "examples": { "bodiesFull": { "value": bodies_full_example() } }
+        }}
     })
 }
 
@@ -1309,6 +1417,107 @@ mod tests {
             assert!(text.contains("ERR_PAYMENT_SIZE"), "{text}");
             assert!(!text.contains("refused for its size"), "{text}");
         }
+    }
+
+    /// The documented body answers are the ones the doors answer: the
+    /// relay's 413 for a send over `SEND_BODY_BYTES`, the 408 and the 503.
+    #[test]
+    fn spec_send_message_names_the_body_bounds() {
+        let spec = openapi_spec();
+        let responses = &spec["paths"]["/sendMessage"]["post"]["responses"];
+        let over =
+            &responses["413"]["content"]["application/json"]["examples"]["bodyTooLarge"]["value"];
+        let size = crate::validation::SEND_BODY_BYTES as u64 + 1;
+        let refusal = bsv_middleware_cloudflare::BodyRefusal::TooLarge {
+            size: Some(size),
+            budget: crate::body_bounds::AUTH_BODY_BYTES,
+        };
+        assert_eq!(
+            Some((over.clone(), 413)),
+            crate::body_bounds::layer_refusal_answer("/sendMessage", 413, &refusal.to_json()),
+            "the documented 413 is the one a sender gets"
+        );
+        assert_eq!(over["code"], "ERR_BODY_TOO_LARGE");
+        assert_eq!(
+            responses["408"]["content"]["application/json"]["examples"]["bodyTimeout"]["value"]
+                ["code"],
+            "ERR_AUTH_BODY_TIMEOUT"
+        );
+        let full = &responses["503"];
+        assert_eq!(
+            full["content"]["application/json"]["examples"]["bodiesFull"]["value"]["code"],
+            "ERR_AUTH_BODIES_FULL"
+        );
+        assert!(full["headers"].get("Retry-After").is_some());
+        let info = spec["info"]["description"].as_str().unwrap();
+        assert!(
+            info.contains("at most 12582912 bytes of one request's body"),
+            "{info}"
+        );
+        assert!(info.contains("at most 25165824 bytes of bodies"), "{info}");
+        assert!(info.contains("carries no BRC-104 signature"), "{info}");
+        assert!(info.contains("at most 30 seconds"), "{info}");
+        for figure in [
+            "at most 12583040 bytes of a `POST /push` body",
+            "16384 of a `POST /session/attest` body",
+            "1049600 of a `POST /broadcast` body",
+            "the largest event payload a subscriber accepts, 1048576",
+            "read at most 12583040 bytes of bodies at once",
+            "reads at most 1000000 bytes of its batch",
+            "at most 4194304 bytes of polling bodies at once",
+            "It is a BSV message box server: each route below lists its answers and figures",
+            "an opt-in R2 upload of a payment's BEEF (see `POST /beef/upload-url`)",
+            "serves the authenticated socket events (`joinRoom`, `leaveRoom`, `sendMessage`, etc.)",
+            "The `/broadcast` figure counts the bytes of the request as the producer sends it, so a producer whose JSON encoder adds whitespace or escapes characters counts those bytes too.",
+        ] {
+            assert!(info.contains(figure), "{figure}: {info}");
+        }
+    }
+
+    /// Every route lists the 408 and the 503 of a body, and a 413; on a
+    /// route that is not a send the 413's example is the request's answer.
+    #[test]
+    fn spec_every_route_lists_its_body_answers() {
+        let spec = openapi_spec();
+        for (path, operations) in spec["paths"].as_object().unwrap() {
+            for (method, operation) in operations.as_object().unwrap() {
+                let r = &operation["responses"];
+                for status in ["408", "413", "503"] {
+                    assert!(r.get(status).is_some(), "{method} {path}: {status}");
+                }
+                assert_eq!(
+                    r["408"]["content"]["application/json"]["examples"]["bodyTimeout"]["value"]
+                        ["code"],
+                    "ERR_AUTH_BODY_TIMEOUT",
+                    "{method} {path}"
+                );
+                assert_eq!(
+                    r["503"]["content"]["application/json"]["examples"]["bodiesFull"]["value"]
+                        ["code"],
+                    "ERR_AUTH_BODIES_FULL",
+                    "{method} {path}"
+                );
+                assert!(
+                    r["503"]["headers"].get("Retry-After").is_some(),
+                    "{method} {path}"
+                );
+            }
+        }
+        let list = &spec["paths"]["/listMessages"]["post"]["responses"];
+        let over = &list["413"]["content"]["application/json"]["examples"]["bodyTooLarge"]["value"];
+        let refusal = bsv_middleware_cloudflare::BodyRefusal::TooLarge {
+            size: Some(crate::validation::SEND_BODY_BYTES as u64 + 1),
+            budget: crate::body_bounds::AUTH_BODY_BYTES,
+        };
+        assert_eq!(
+            Some((over.clone(), 413)),
+            crate::body_bounds::layer_refusal_answer("/listMessages", 413, &refusal.to_json()),
+        );
+        assert!(!over["description"].as_str().unwrap().contains("send"));
+        assert!(list["503"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("ERR_D1_UNAVAILABLE"));
     }
 
     #[test]
