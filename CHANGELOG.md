@@ -6,6 +6,14 @@ tag publishes the release. Before 0.5.5 releases were cut from a private canonic
 repository with a release script that scrubbed every Cloudflare resource identifier;
 the `scrub` check (`tools/scrub.sh`) now holds that rule on every pull request.
 
+## [0.8.11] - 2026-11-28
+
+bsv-rs's floor moves from `0.8.14` to `0.8.15`. The requirement keeps its form (a caret) and its features (`auth`, `wallet`, `transaction`, `wasm`). No other requirement moves, `wrangler.toml` is unchanged, and no migration is added.
+
+- **What moved.** `Cargo.toml`: `bsv-rs = "0.8.15"`. `Cargo.lock` moves bsv-rs (its version and its checksum) and this crate's own version; nothing else. The version guard (`tests/middleware_version_guard.rs`) asserts the lock's one bsv-rs at `0.8.15`. The load generator (`tests/load_gen`) asks `bsv-rs = "0.8.15"` in its manifest, and its own lock moves bsv-rs from `0.8.14` to `0.8.15` and nothing else.
+- **The advisories it takes.** bsv-rs 0.8.15 is the patched version of six published advisories: GHSA-f2rq-878r-pgxv, GHSA-jx5m-j63r-7fgw, GHSA-pfv3-7r7f-mhgh, GHSA-jjhc-7hvh-c3hm, GHSA-mp9c-g2q9-q3qw and GHSA-jgrp-wvcx-vxf3.
+- **The payment door's saved state.** The payment door's saved state carries a new magic: a state saved by an earlier build is no state, and its reading starts over.
+
 ## [0.8.10] - 2026-11-28
 
 The relay reads every request body under its own figures: before the caller is known at the three doors that read one (the BRC-31 layer, the HTTP session lane and the Socket.IO polling POST), and after the bearer at the three bearer-gated routes (`/push`, `/session/attest`, `/broadcast`). The BRC-31 layer moves to bsv-middleware-cloudflare 0.7.8 on bsv-middleware-core 0.4.7 (both pinned exactly); bsv-rs stays 0.8.14. No other requirement moves, no wrangler setting is added, and no migration.
