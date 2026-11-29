@@ -94,6 +94,16 @@ impl HubStore {
         }
     }
 
+    /// What a send that owes a delivery fee asks each recipient's hub
+    /// mailbox before the wallet (0.8.12): wherever a listing reads the hub.
+    pub fn paid_ask(self) -> PaidAsk {
+        match self {
+            HubStore::Kv => PaidAsk::Nothing,
+            HubStore::Sql => PaidAsk::HeldAndBound,
+            HubStore::KvDrain => PaidAsk::Held,
+        }
+    }
+
     /// Whether this request may reach `MessageHubSql` at all.
     #[cfg(test)]
     pub fn reaches_sql_class(self) -> bool {
@@ -101,6 +111,19 @@ impl HubStore {
             || self.send_path() != StorePath::D1
             || self.read_path() != StorePath::D1
     }
+}
+
+/// What a paid send asks each recipient's hub mailbox before the wallet
+/// (0.8.12, `HubStore::paid_ask`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaidAsk {
+    /// Nothing: no listing reads the hub.
+    Nothing,
+    /// The ids it holds and its bound: the hub's mailbox stores the sends.
+    HeldAndBound,
+    /// The ids it holds: the listing merges the hub's rows by id, and no
+    /// send stores a row there.
+    Held,
 }
 
 /// The binding the archive consumer tells a row's archive is written
@@ -203,6 +226,24 @@ mod tests {
         assert_eq!(HubStore::KvDrain.hub_binding(), "MESSAGE_HUB");
         assert_eq!(HubStore::KvDrain.send_path(), StorePath::D1);
         assert_eq!(HubStore::KvDrain.read_path(), StorePath::D1AndDrain);
+    }
+
+    // A paid send asks each recipient's hub mailbox before the wallet wherever
+    // a listing reads the hub: the ids it holds and its bound under `sql`,
+    // the ids alone under `kv-drain`, where no send stores a row there;
+    // nothing under `kv`.
+    #[test]
+    fn a_paid_send_asks_the_hub_wherever_a_listing_reads_it() {
+        assert_eq!(HubStore::Kv.paid_ask(), PaidAsk::Nothing);
+        assert_eq!(HubStore::Sql.paid_ask(), PaidAsk::HeldAndBound);
+        assert_eq!(HubStore::KvDrain.paid_ask(), PaidAsk::Held);
+        for store in [HubStore::Kv, HubStore::Sql, HubStore::KvDrain] {
+            assert_eq!(
+                store.paid_ask() != PaidAsk::Nothing,
+                store.read_path() != StorePath::D1,
+                "{store:?}"
+            );
+        }
     }
 
     /// The class's fetches one request of each path makes, as the dispatch

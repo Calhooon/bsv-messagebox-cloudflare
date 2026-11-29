@@ -224,6 +224,41 @@ fn e4_the_ruled_bound_refuses_the_10001st_row_and_holds_the_10000th() {
     assert_eq!(put(&db, "m10000", "x"), Inserted::Stored);
 }
 
+// 0.8.12: before a paid send, the ids the mailbox holds and its bound by
+// E4's rule, read and nothing written.
+#[test]
+fn a_paid_sends_check_reads_the_held_ids_and_the_bound_and_writes_nothing() {
+    let db = hub();
+    assert_eq!(put(&db, "m1", "x"), Inserted::Stored);
+    assert_eq!(put(&db, "m2", "yy"), Inserted::Stored);
+    let tight = Bounds { rows: 3, bytes: 10 };
+    let (held, full) = check(&db, &["m2".into(), "m9".into()], 1, tight).unwrap();
+    assert_eq!(held, HashSet::from(["m2".to_string()]));
+    assert_eq!(full, None, "a third row of 1 byte fits");
+    // The bytes: 3 held, 8 more would pass 10.
+    let (_, full) = check(&db, &["m9".into()], 8, tight).unwrap();
+    assert_eq!(
+        full,
+        Some(Full {
+            resource: "bytes".into(),
+            limit: 10,
+            held: 3,
+        })
+    );
+    // The rows: at 2 of 2.
+    let (_, full) = check(&db, &[], 0, Bounds { rows: 2, bytes: 10 }).unwrap();
+    assert_eq!(
+        full,
+        Some(Full {
+            resource: "messages".into(),
+            limit: 2,
+            held: 2,
+        })
+    );
+    assert_eq!(counters(&db).unwrap(), (2, 3), "nothing written");
+    assert!(state_of(&db, "m9").is_none());
+}
+
 #[test]
 fn e4_the_bytes_bound_is_1_gib_of_stored_text() {
     let db = hub();

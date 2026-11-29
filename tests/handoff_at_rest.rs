@@ -32,11 +32,18 @@ use rust_message_box::beef_door::{
     BeefStore, Chunks, Slice, Slices, Stamp, ROOT_LOOKUPS_PER_PASS, SCRIPT_INPUTS_PER_PASS,
     SCRIPT_WEIGHT_PER_PASS, VERIFY_SLICE_MILLIS,
 };
+use rust_message_box::handoff::END_FEE_SQL;
 use rust_message_box::handoff::{
     ack_delete_sql, ack_update_sql, drain_fees, forget_unnamed, hand_off, reclaim_released,
     stored_body, DeferredFee, Drained, Fee, FeeLedger, FeeWallet, HandedOff, Paid, PaymentStore,
     Reclaimed, RowRefs, Seams, FORGET_RELEASED_SQL, INSERT_MESSAGE_SQL, LIST_MESSAGES_SQL,
     READER_METADATA, RELEASED_KEYS_SQL, ROW_NAMES_KEY_SQL,
+};
+use rust_message_box::handoff::{
+    after_stored, held_ids_sql, land_claimed, send_digest, taken_for_refused, ClaimStore, Claimed,
+    ClaimedRow, FeeClaim, SqlValue, Statement, Stored, WalletAnswer, ANNOUNCED_ROWS_SQL,
+    DEFER_FEE_SQL, DUE_FEES_SQL, FEES_FIGURE_SQL, FEE_CLAIMED_SQL, FEE_CLAIM_SQL, FEE_OWES_KEY_SQL,
+    INSERT_CLAIMED_MESSAGE_SQL, LAST_ENDED_SQL, PUT_OFF_FEE_SQL, SETTLE_FEE_SQL, TAKEN_FEE_SQL,
 };
 use rust_message_box::handoff::{health_figure, FeeFigure, FEE_ATTEMPTS_CEILING};
 use rust_message_box::handoff::{
@@ -47,12 +54,16 @@ use rust_message_box::handoff::{
     reclaim_minted, Expired, FORGET_MINTED_SQL, MINTED_DUE_SQL, MINTED_MARGIN_SECS, MINT_SQL,
     POSTPONE_MINTED_SQL,
 };
+use rust_message_box::handoff::{
+    ANNOUNCED_SQL, ANNOUNCE_OWES_KEY_SQL, DUE_ANNOUNCES_SQL, OWE_ANNOUNCE_SQL, PUT_OFF_ANNOUNCE_SQL,
+};
 use rust_message_box::payments::{
     judge_delivery_at_rest, judge_delivery_inline_at_rest, judge_delivery_output, Judged,
 };
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use support::*;
@@ -183,19 +194,25 @@ struct Wallet {
     handed: RefCell<Vec<usize>>,
     arguments: RefCell<Vec<Value>>,
     down: Cell<bool>,
+    /// It refuses the payer's bytes (`WalletAnswer::Refused`).
+    refuses: Cell<bool>,
 }
 
 #[async_trait::async_trait(?Send)]
 impl FeeWallet for Wallet {
-    async fn internalize(&self, args: &Value) -> Result<bool, String> {
+    async fn internalize(&self, args: &Value) -> Result<WalletAnswer, String> {
         if self.down.get() {
             return Err("wallet-infra answered 502".to_string());
+        }
+        if self.refuses.get() {
+            self.arguments.borrow_mut().push(args.clone());
+            return Ok(WalletAnswer::Refused("BEEF is not AtomicBEEF".to_string()));
         }
         if let Some(tx) = args.get("tx") {
             self.handed.borrow_mut().push(tx.to_string().len());
         }
         self.arguments.borrow_mut().push(args.clone());
-        Ok(true)
+        Ok(WalletAnswer::Accepted)
     }
 }
 
@@ -226,58 +243,183 @@ impl Announcer for Broadcaster {
     }
 }
 
-/// The ledger of deferred fees, and of the announcements owed; each fee's
-/// end, and the relay's word on wallet-infra's reach into the bucket.
-#[derive(Default)]
+/// The ledger: the deferred fees on the relay's SQLite by the relay's own
+/// statements (`DEFER_FEE_SQL`, `DUE_FEES_SQL`, `END_FEE_SQL`, ...), as the
+/// send's batch writes them (0.8.12), and the announcements owed the same way
+/// (`OWE_ANNOUNCE_SQL`, ...); the relay's word on wallet-infra's reach into
+/// the bucket in memory.
 struct Ledger {
-    rows: RefCell<Vec<DeferredFee>>,
-    announces: RefCell<Vec<(OwedAnnounce, String)>>,
-    ended: RefCell<Vec<(String, String)>>,
+    db: Rc<rusqlite::Connection>,
     word: RefCell<Option<(String, u64)>>,
+}
+
+impl Ledger {
+    fn new(db: Rc<rusqlite::Connection>) -> Self {
+        Self {
+            db,
+            word: RefCell::new(None),
+        }
+    }
+
+    /// The announcements owed and the word of each, in the order they were
+    /// written.
+    fn announces(&self) -> Vec<(OwedAnnounce, String)> {
+        let mut statement = self
+            .db
+            .prepare(
+                "SELECT key, etag, txid, attempts, next_at, COALESCE(last_word, '') \
+                 FROM announce_owed ORDER BY rowid",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                Ok((
+                    OwedAnnounce {
+                        key: row.get(0)?,
+                        etag: row.get(1)?,
+                        txid: row.get(2)?,
+                        attempts: row.get(3)?,
+                        next_at: row.get(4)?,
+                    },
+                    row.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// The fees owed (not ended), in the order they were written.
+    fn rows(&self) -> Vec<DeferredFee> {
+        let mut statement = self
+            .db
+            .prepare(
+                "SELECT key, etag, txid, args, named, attempts, next_at FROM fee_internalize \
+                 WHERE ended IS NULL ORDER BY rowid",
+            )
+            .unwrap();
+        statement
+            .query_map([], fee_row)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Each fee ended and its reason, in the order they ended.
+    fn ended(&self) -> Vec<(String, String)> {
+        let mut statement = self
+            .db
+            .prepare("SELECT key, ended FROM fee_internalize WHERE ended IS NOT NULL ORDER BY updated_at, rowid")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// A fee owed, written as the send's batch writes it.
+    fn push(&self, fee: &DeferredFee) {
+        self.db
+            .execute(
+                DEFER_FEE_SQL,
+                rusqlite::params![
+                    fee.key,
+                    fee.etag,
+                    fee.txid,
+                    fee.args,
+                    fee.named,
+                    fee.attempts,
+                    fee.next_at
+                ],
+            )
+            .unwrap();
+    }
+}
+
+fn fee_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeferredFee> {
+    Ok(DeferredFee {
+        key: row.get(0)?,
+        etag: row.get(1)?,
+        txid: row.get(2)?,
+        args: row.get(3)?,
+        named: row.get(4)?,
+        attempts: row.get(5)?,
+        next_at: row.get(6)?,
+    })
 }
 
 #[async_trait::async_trait(?Send)]
 impl FeeLedger for Ledger {
     async fn defer(&self, fee: &DeferredFee) -> Result<(), String> {
-        let mut rows = self.rows.borrow_mut();
-        if !rows.iter().any(|row| row.key == fee.key) {
-            rows.push(fee.clone());
-        }
+        self.push(fee);
         Ok(())
     }
     async fn due(&self, now: u64, limit: u32) -> Result<Vec<DeferredFee>, String> {
-        let rows = self.rows.borrow();
-        let due = rows.iter().filter(|row| row.next_at <= now);
-        Ok(due.take(limit as usize).cloned().collect())
+        let mut statement = self.db.prepare(DUE_FEES_SQL).unwrap();
+        let due = statement
+            .query_map(rusqlite::params![now, limit], fee_row)
+            .unwrap()
+            .collect::<Result<_, _>>();
+        due.map_err(|e| e.to_string())
     }
     async fn settle(&self, key: &str) -> Result<(), String> {
-        self.rows.borrow_mut().retain(|row| row.key != key);
+        self.db.execute(SETTLE_FEE_SQL, [key]).unwrap();
         Ok(())
     }
-    async fn put_off(&self, key: &str, attempts: u32, next_at: u64, _: &str) -> Result<(), String> {
-        for row in self.rows.borrow_mut().iter_mut().filter(|r| r.key == key) {
-            row.attempts = attempts;
-            row.next_at = next_at;
-        }
+    async fn put_off(
+        &self,
+        key: &str,
+        attempts: u32,
+        next_at: u64,
+        why: &str,
+    ) -> Result<(), String> {
+        self.db
+            .execute(
+                PUT_OFF_FEE_SQL,
+                rusqlite::params![attempts, next_at, why, key],
+            )
+            .unwrap();
         Ok(())
     }
     async fn owes(&self, key: &str) -> Result<bool, String> {
-        Ok(self.rows.borrow().iter().any(|row| row.key == key)
-            || self.announces.borrow().iter().any(|(a, _)| a.key == key))
+        let fee = self
+            .db
+            .prepare(FEE_OWES_KEY_SQL)
+            .unwrap()
+            .exists([key])
+            .unwrap();
+        let announce = self
+            .db
+            .prepare(ANNOUNCE_OWES_KEY_SQL)
+            .unwrap()
+            .exists([key])
+            .unwrap();
+        Ok(fee || announce)
     }
     async fn end(&self, key: &str, why: &str) -> Result<(), String> {
-        self.rows.borrow_mut().retain(|row| row.key != key);
-        self.ended
-            .borrow_mut()
-            .push((key.to_string(), why.to_string()));
+        self.db
+            .execute(END_FEE_SQL, rusqlite::params![why, why, key])
+            .unwrap();
         Ok(())
     }
     async fn figure(&self) -> Result<FeeFigure, String> {
+        let (owed, ended): (i64, i64) = self
+            .db
+            .query_row(FEES_FIGURE_SQL, [], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap();
+        let last: Option<String> = self.db.query_row(LAST_ENDED_SQL, [], |row| row.get(0)).ok();
         Ok(FeeFigure {
-            owed: self.rows.borrow().len() as u64,
-            ended: self.ended.borrow().len() as u64,
-            last_ended: self.ended.borrow().last().map(|(_, why)| why.clone()),
+            owed: owed as u64,
+            ended: ended as u64,
+            last_ended: last,
         })
+    }
+    async fn taken(&self, key: &str, txid: &str, why: &str) -> Result<(), String> {
+        self.db
+            .execute(TAKEN_FEE_SQL, rusqlite::params![key, txid, why, why])
+            .unwrap();
+        Ok(())
     }
     async fn wallet_word(&self) -> Result<Option<(String, u64)>, String> {
         Ok(self.word.borrow().clone())
@@ -287,19 +429,32 @@ impl FeeLedger for Ledger {
         Ok(())
     }
     async fn owe_announce(&self, owed: &OwedAnnounce, word: &str) -> Result<(), String> {
-        let mut announces = self.announces.borrow_mut();
-        if !announces.iter().any(|(a, _)| a.key == owed.key) {
-            announces.push((owed.clone(), word.to_string()));
-        }
+        self.db
+            .execute(
+                OWE_ANNOUNCE_SQL,
+                rusqlite::params![owed.key, owed.etag, owed.txid, owed.next_at, word],
+            )
+            .unwrap();
         Ok(())
     }
     async fn due_announces(&self, now: u64, limit: u32) -> Result<Vec<OwedAnnounce>, String> {
-        let announces = self.announces.borrow();
-        let due = announces.iter().filter(|(a, _)| a.next_at <= now);
-        Ok(due.take(limit as usize).map(|(a, _)| a.clone()).collect())
+        let mut statement = self.db.prepare(DUE_ANNOUNCES_SQL).unwrap();
+        let due = statement
+            .query_map(rusqlite::params![now, limit], |row| {
+                Ok(OwedAnnounce {
+                    key: row.get(0)?,
+                    etag: row.get(1)?,
+                    txid: row.get(2)?,
+                    attempts: row.get(3)?,
+                    next_at: row.get(4)?,
+                })
+            })
+            .unwrap()
+            .collect::<Result<_, _>>();
+        due.map_err(|e| e.to_string())
     }
     async fn announced(&self, key: &str) -> Result<(), String> {
-        self.announces.borrow_mut().retain(|(a, _)| a.key != key);
+        self.db.execute(ANNOUNCED_SQL, [key]).unwrap();
         Ok(())
     }
     async fn put_off_announce(
@@ -309,16 +464,12 @@ impl FeeLedger for Ledger {
         next_at: u64,
         word: &str,
     ) -> Result<(), String> {
-        for (a, last) in self
-            .announces
-            .borrow_mut()
-            .iter_mut()
-            .filter(|(a, _)| a.key == key)
-        {
-            a.attempts = attempts;
-            a.next_at = next_at;
-            *last = word.to_string();
-        }
+        self.db
+            .execute(
+                PUT_OFF_ANNOUNCE_SQL,
+                rusqlite::params![attempts, next_at, word, key],
+            )
+            .unwrap();
         Ok(())
     }
 }
@@ -363,6 +514,23 @@ impl RowRefs for Rows<'_> {
     async fn claimed(&self, key: &str) -> Result<bool, String> {
         let mut statement = self.0.prepare(CLAIMED_SQL).unwrap();
         statement.exists([key]).map_err(|e| e.to_string())
+    }
+    async fn claimed_for(&self, txid: &str, output_index: u32) -> Result<Option<String>, String> {
+        claim_of(self.0, txid, output_index)
+    }
+    async fn held_ids(&self, ids: &[String]) -> Result<Vec<String>, String> {
+        held_of(self.0, ids)
+    }
+    async fn hint_rows(&self, ids: &[String], sender: &str, hint: &Value) -> Result<(), String> {
+        for id in ids {
+            self.0
+                .execute(
+                    ANNOUNCED_ROWS_SQL,
+                    rusqlite::params![hint.to_string(), id, sender],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
     async fn mint(&self, key: &str, deadline: u64) -> Result<(), String> {
         self.0
@@ -411,6 +579,8 @@ fn d1() -> rusqlite::Connection {
     db.execute_batch(include_str!("../migrations/0008_beef_minted.sql"))
         .unwrap();
     db.execute_batch(include_str!("../migrations/0009_fee_terminal.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("../migrations/0012_fee_claims.sql"))
         .unwrap();
     db.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, D1_ROW_BYTES);
     db.execute(
@@ -471,17 +641,29 @@ struct World {
     wallet: Wallet,
     ledger: Ledger,
     arc: Broadcaster,
-    db: rusqlite::Connection,
+    db: Rc<rusqlite::Connection>,
+    /// Each send's payment as its request carried it, and the upload it
+    /// names, by message id.
+    payments: RefCell<HashMap<String, (Value, Option<String>)>>,
+    /// The broadcaster's word on the last send stored (`after_stored`).
+    hint: RefCell<Option<Hint>>,
+    /// The Worker ends right after the next batch lands: nothing after it
+    /// runs (`after_stored`, the bytes nothing names).
+    ends_after_batch: Cell<bool>,
 }
 
 impl World {
     fn new() -> Self {
+        let db = Rc::new(d1());
         Self {
             blobs: Blobs::default(),
             wallet: Wallet::default(),
-            ledger: Ledger::default(),
+            ledger: Ledger::new(db.clone()),
             arc: Broadcaster::default(),
-            db: d1(),
+            db,
+            payments: RefCell::new(HashMap::new()),
+            hint: RefCell::new(None),
+            ends_after_batch: Cell::new(false),
         }
     }
 
@@ -532,9 +714,15 @@ struct Sent {
     wallet: Wallet,
     ledger: Ledger,
     arc: Broadcaster,
-    db: rusqlite::Connection,
+    db: Rc<rusqlite::Connection>,
     spool_key: String,
 }
+
+// SAFETY: a `Sent` is made on the small-stack thread and moved, whole, to
+// the test's thread when that thread has ended: every `Rc` it holds (the
+// database, the ledger's handle to it) moves with it, and none is left
+// behind or shared between the two threads.
+unsafe impl Send for Sent {}
 
 /// A thread with a 1 MiB stack, as in the NL-4 witness.
 fn on_a_small_stack<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
@@ -595,6 +783,216 @@ async fn send_into(
     message_id: &str,
     spool_key: &str,
 ) -> (Judged, HandedOff) {
+    let (judged, handed, landed) =
+        try_send_into(world, chain, uploaded, rows, message_id, spool_key)
+            .await
+            .expect("nothing after the verdict refuses the payment");
+    assert_eq!(landed, Landed::Stored, "the recipient's row is stored");
+    (judged, handed)
+}
+
+/// The text of the message every send of this witness carries.
+const MESSAGE: &str = "a message that was paid for";
+
+/// What makes a send of this witness this send: the sender, the recipient,
+/// the box (`notifications`, box 1) and the message id, and its message.
+fn digest_of(message_id: &str) -> String {
+    send_digest(
+        &sender(),
+        "notifications",
+        &[(RECIPIENT.to_string(), message_id.to_string())],
+        &json!(MESSAGE),
+    )
+}
+
+/// The send a fee's outpoint is claimed for, by the route's statement.
+fn claim_of(
+    db: &rusqlite::Connection,
+    txid: &str,
+    output_index: u32,
+) -> Result<Option<String>, String> {
+    let mut statement = db.prepare(FEE_CLAIMED_SQL).map_err(|e| e.to_string())?;
+    let mut rows = statement
+        .query(rusqlite::params![txid, output_index])
+        .map_err(|e| e.to_string())?;
+    match rows.next().map_err(|e| e.to_string())? {
+        Some(row) => row.get(0).map(Some).map_err(|e| e.to_string()),
+        None => Ok(None),
+    }
+}
+
+/// Of `ids`, those a stored row holds, by the route's statement.
+fn held_of(db: &rusqlite::Connection, ids: &[String]) -> Result<Vec<String>, String> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = db
+        .prepare(&held_ids_sql(ids.len()))
+        .map_err(|e| e.to_string())?;
+    let held = statement
+        .query_map(rusqlite::params_from_iter(ids), |row| row.get(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>();
+    held.map_err(|e| e.to_string())
+}
+
+/// The claimed send's batch on the relay's SQLite: one transaction, every
+/// statement or none, as D1's `batch()` is. Its failure carries no word of
+/// SQLite's: the decision on what the batch did reads the store, never an
+/// error's text (`land_claimed`).
+struct Sqlite<'a>(&'a rusqlite::Connection);
+
+#[async_trait::async_trait(?Send)]
+impl ClaimStore for Sqlite<'_> {
+    async fn batch(&self, statements: &[Statement]) -> worker::Result<()> {
+        let failed = |_| worker::Error::RustError("the batch failed".to_string());
+        let batch = self.0.unchecked_transaction().map_err(failed)?;
+        for statement in statements {
+            let values = statement.values.iter().map(|value| match value {
+                SqlValue::Text(s) => rusqlite::types::Value::Text(s.clone()),
+                SqlValue::Int(i) => rusqlite::types::Value::Integer(*i),
+                SqlValue::Null => rusqlite::types::Value::Null,
+            });
+            batch
+                .execute(statement.sql, rusqlite::params_from_iter(values))
+                .map_err(failed)?;
+        }
+        batch.commit().map_err(failed)
+    }
+    async fn claimed_for(&self, txid: &str, output_index: u32) -> worker::Result<Option<String>> {
+        claim_of(self.0, txid, output_index).map_err(worker::Error::RustError)
+    }
+    async fn held_ids(&self, ids: &[String]) -> worker::Result<Vec<String>> {
+        held_of(self.0, ids).map_err(worker::Error::RustError)
+    }
+}
+
+/// What the store batch did (`storage::Claimed`, the route's own answer).
+type Landed = Claimed;
+
+/// `send_into`, its hand-off's refusal and what the batch did as they are.
+async fn try_send_into(
+    world: &World,
+    chain: &Chain,
+    uploaded: Option<&str>,
+    rows: bool,
+    message_id: &str,
+    spool_key: &str,
+) -> Result<(Judged, HandedOff, Landed), (Value, u16)> {
+    let (judged, handed) = hand_into(world, chain, uploaded, rows, message_id, spool_key).await?;
+    let landed = land_into(world, &judged, &handed, rows, message_id).await;
+    Ok((judged, handed, landed))
+}
+
+/// The recipient's row of a send that was handed off, landed with the claim.
+fn row_into(
+    world: &World,
+    judged: &Judged,
+    handed: &HandedOff,
+    rows: bool,
+    message_id: &str,
+) -> Landed {
+    block_on(land_into(world, judged, handed, rows, message_id))
+}
+
+/// What the route does with a send that was handed off
+/// (`routes::send_message::store_claimed`): the hand-off's own answers, the
+/// batch through the Worker's own decision (`land_claimed`), and after it the
+/// announcement and the bytes nothing names; a batch refused as the duplicate
+/// counts the fee the wallet took.
+async fn land_into(
+    world: &World,
+    judged: &Judged,
+    handed: &HandedOff,
+    rows: bool,
+    message_id: &str,
+) -> Landed {
+    match handed.fee {
+        Fee::SameSend => return Landed::Again,
+        Fee::Duplicate => return Landed::Duplicate,
+        _ => {}
+    }
+    let message = json!(MESSAGE);
+    let body = stored_body(
+        &message,
+        rows.then_some((&handed.payment, &json!([recipient_output()]))),
+    );
+    let beef_key = rows
+        .then(|| handed.payment["beefR2Key"].as_str())
+        .flatten()
+        .map(str::to_string);
+    let claim = FeeClaim {
+        txid: judged.txid.clone(),
+        output_index: delivery_output()["outputIndex"].as_u64().unwrap() as u32,
+        send: digest_of(message_id),
+    };
+    let row = ClaimedRow {
+        message_id: message_id.to_string(),
+        box_id: 1,
+        recipient: RECIPIENT.to_string(),
+        body,
+        beef_key,
+    };
+    let rows_naming = usize::from(row.beef_key.is_some());
+    let landed = land_claimed(
+        &Sqlite(&world.db),
+        &sender(),
+        std::slice::from_ref(&row),
+        &claim,
+        handed.owed.as_ref(),
+        handed.announce.as_ref(),
+    )
+    .await;
+    let stored_rows = Rows(&world.db);
+    let seams = seams!(world, stored_rows);
+    let (payment, r2_key) = world.payments.borrow()[message_id].clone();
+    match landed {
+        Ok(Claimed::Stored) if world.ends_after_batch.get() => Claimed::Stored,
+        Ok(Claimed::Stored) => {
+            let ids = [message_id.to_string()];
+            let hint = after_stored(
+                &seams,
+                &Stored {
+                    payment: &payment,
+                    r2_key: r2_key.as_deref(),
+                    handed,
+                    ids: &ids,
+                    sender: &sender(),
+                    now: NOW,
+                },
+            )
+            .await;
+            *world.hint.borrow_mut() = hint;
+            forget_unnamed(&seams, rows_naming, handed, r2_key.as_deref(), false).await;
+            Claimed::Stored
+        }
+        Ok(refused) => {
+            // As the route: the payment used is the stored send's own
+            // outpoint; only the duplicate's payment is counted as taken.
+            if refused == Claimed::Duplicate {
+                taken_for_refused(&world.ledger, handed, &claim, "refused")
+                    .await
+                    .unwrap();
+            }
+            forget_unnamed(&seams, 0, handed, r2_key.as_deref(), true).await;
+            refused
+        }
+        Err(e) => {
+            forget_unnamed(&seams, 0, handed, r2_key.as_deref(), true).await;
+            panic!("the store answers: {e}")
+        }
+    }
+}
+
+/// The door and the hand-off of one send.
+async fn hand_into(
+    world: &World,
+    chain: &Chain,
+    uploaded: Option<&str>,
+    rows: bool,
+    message_id: &str,
+    spool_key: &str,
+) -> Result<(Judged, HandedOff), (Value, u16)> {
     let sender = sender();
     let server_output = delivery_output();
     let headers = headers(chain);
@@ -622,6 +1020,11 @@ async fn send_into(
             "description": "a paid message"
         }),
     };
+
+    world.payments.borrow_mut().insert(
+        message_id.to_string(),
+        (payment.clone(), uploaded.map(str::to_string)),
+    );
 
     // The door.
     let judged = match uploaded {
@@ -665,6 +1068,7 @@ async fn send_into(
 
     // The hand-off.
     let stored_rows = Rows(&world.db);
+    let digest = digest_of(message_id);
     let handed = hand_off(
         &seams!(world, stored_rows),
         &Paid {
@@ -675,30 +1079,17 @@ async fn send_into(
             server_output: Some(&server_output),
             stamp: judged.stamp.as_ref(),
             txid: Some(&judged.txid),
+            send: Some(&digest),
+            ids: &[message_id.to_string()],
+            recipients: &[RECIPIENT.to_string()],
+            mailboxes: None,
             rows,
             reader: &wallet(SERVER_KEY).identity_key().to_hex(),
             now: NOW,
         },
     )
-    .await
-    .expect("nothing after the verdict refuses the payment");
-
-    // The recipient's row, by the route's statement.
-    let message = json!("a message that was paid for");
-    let body = stored_body(
-        &message,
-        rows.then_some((&handed.payment, &json!([recipient_output()]))),
-    );
-    let beef_key = rows.then(|| handed.payment["beefR2Key"].as_str()).flatten();
-    let stored = world
-        .db
-        .execute(
-            INSERT_MESSAGE_SQL,
-            rusqlite::params![message_id, 1, sender, RECIPIENT, body, beef_key],
-        )
-        .expect("the recipient's row is stored");
-    assert_eq!(stored, 1);
-    (judged, handed)
+    .await?;
+    Ok((judged, handed))
 }
 
 /// The recipient's row as the witness reads it: one message, its payment
@@ -750,7 +1141,7 @@ fn a_valid_payment_of_100_000_links_is_accepted_end_to_end() {
     // was handed nothing in the request.
     assert_eq!(sent.handed.fee, Fee::Deferred);
     assert!(sent.wallet.arguments.borrow().is_empty());
-    let owed = sent.ledger.rows.borrow();
+    let owed = sent.ledger.rows();
     assert_eq!(owed.len(), 1);
     assert_eq!(owed[0].key, sent.spool_key);
     assert_eq!(owed[0].txid, subject_txid(&beef));
@@ -780,7 +1171,7 @@ fn the_same_payment_uploaded_to_r2_stays_where_it_arrived() {
     assert_eq!(sent.blobs.objects.borrow().len(), 1);
     assert_eq!(sent.handed.fee, Fee::Deferred);
     assert!(sent.wallet.arguments.borrow().is_empty());
-    let owed = sent.ledger.rows.borrow();
+    let owed = sent.ledger.rows();
     assert_eq!(owed.len(), 1);
     assert_eq!(
         (owed[0].key.as_str(), owed[0].etag.as_str()),
@@ -799,7 +1190,7 @@ fn an_everyday_payment_is_internalized_in_the_request_and_its_row_names_the_byte
     the_row_names_the_bytes_at_rest(&sent, &beef, &sent.spool_key);
     assert_eq!(sent.handed.fee, Fee::Internalized);
     assert_eq!(sent.wallet.handed.borrow().len(), 1, "wallet-infra, once");
-    assert!(sent.ledger.rows.borrow().is_empty(), "nothing is owed");
+    assert!(sent.ledger.rows().is_empty(), "nothing is owed");
     // The fee that fits is recorded inline, as `tx` in the one shape
     // wallet-infra decodes as it comes: the hex string (`[SRC] bsv-rs 0.4.1
     // src/wallet/types.rs:24-43`, `hex_bytes`; rust-wallet-infra@50a282f
@@ -867,7 +1258,7 @@ fn the_object_names_the_relay(sent: &Sent, key: &str, beef: &[u8]) {
     let etag = &objects[key].1;
     let row: Value = serde_json::from_str(&sent.listed[0].1).unwrap();
     assert_eq!(&row["payment"]["beefEtag"], etag);
-    for fee in sent.ledger.rows.borrow().iter() {
+    for fee in sent.ledger.rows().iter() {
         assert_eq!(&fee.etag, etag);
     }
 }
@@ -896,7 +1287,7 @@ fn an_upload_that_names_no_reader_has_it_in_its_row_and_is_never_written_again()
     let row: Value = serde_json::from_str(&sent.listed[0].1).unwrap();
     assert_eq!(row["payment"]["beefReader"], json!(relay()));
     assert_eq!(row["payment"]["beefEtag"], "uploaded");
-    assert_eq!(sent.ledger.rows.borrow()[0].etag, "uploaded");
+    assert_eq!(sent.ledger.rows()[0].etag, "uploaded");
 
     on_a_small_stack(|| {
         let world = World::new();
@@ -927,27 +1318,642 @@ fn an_upload_that_names_no_reader_has_it_in_its_row_and_is_never_written_again()
     });
 }
 
+/// One payment under two message ids, each its own request: two sends. The
+/// payment is claimed for the first; the second is refused by name, nothing
+/// of it is handed to the wallet and no row of it is stored. The key is never
+/// written again, and the first row keeps its etag.
 #[test]
-fn a_re_sent_key_is_never_written_again_and_both_rows_keep_its_etag() {
+fn a_re_sent_key_is_never_written_again_and_its_second_send_is_refused_by_name() {
     on_a_small_stack(|| {
         let world = World::new();
         let chain = chain_atomic_beef(10, 0);
-        for message_id in ["m-1", "m-2"] {
-            block_on(send_into(
-                &world,
-                &chain,
-                Some(UPLOADED),
-                true,
-                message_id,
-                SPOOL,
-            ));
-        }
+        block_on(send_into(
+            &world,
+            &chain,
+            Some(UPLOADED),
+            true,
+            "m-1",
+            SPOOL,
+        ));
+        let refused = block_on(try_send_into(
+            &world,
+            &chain,
+            Some(UPLOADED),
+            true,
+            "m-2",
+            SPOOL,
+        ));
+        a_second_use_refused(refused, &chain);
+        assert_eq!(world.wallet.arguments.borrow().len(), 1, "handed once");
         assert_eq!(world.blobs.spools.get(), 0, "never written");
-        for (_, body) in world.listed() {
-            let row: Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(row["payment"]["beefEtag"], json!("uploaded"));
+        let listed = world.listed();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, "m-1");
+        let row: Value = serde_json::from_str(&listed[0].1).unwrap();
+        assert_eq!(row["payment"]["beefEtag"], json!("uploaded"));
+    });
+}
+
+/// The second use of a delivery-fee payment, refused by its own code, with a
+/// sentence that says what to do and the outpoint it names.
+fn a_second_use_refused(answer: Result<(Judged, HandedOff, Landed), (Value, u16)>, chain: &Chain) {
+    let (body, status) = match answer {
+        Err(refused) => refused,
+        Ok((_, handed, landed)) => panic!("served again: {landed:?}, {:?}", handed.fee),
+    };
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], "ERR_PAYMENT_USED", "{body}");
+    assert_eq!(body["txid"], subject_txid(&chain.beef), "{body}");
+    assert_eq!(body["outputIndex"], 0, "{body}");
+    let description = body["description"].as_str().unwrap_or_default();
+    assert!(description.contains("another send"), "{description}");
+    assert!(
+        description.contains("Pay again for a new send."),
+        "{description}"
+    );
+}
+
+// ---- one payment, one send ----
+
+/// The same send again (the same message id, recipient, box and message, so
+/// the same digest) after its rows landed: answered as the first time. The
+/// wallet is not asked again and nothing new is written.
+#[test]
+fn the_same_send_again_is_answered_as_the_first_time_and_nothing_is_handed_twice() {
+    on_a_small_stack(|| {
+        for uploaded in [Some(UPLOADED), None] {
+            let world = World::new();
+            let chain = chain_atomic_beef(10, 0);
+            block_on(send_into(&world, &chain, uploaded, true, "m-1", SPOOL));
+            let spools = world.blobs.spools.get();
+            let (_, again, landed) =
+                block_on(try_send_into(&world, &chain, uploaded, true, "m-1", SPOOL))
+                    .expect("the same send is not refused");
+            assert_eq!(landed, Landed::Again, "{uploaded:?}");
+            assert_eq!(again.fee, Fee::SameSend, "{uploaded:?}");
+            assert_eq!(world.wallet.arguments.borrow().len(), 1, "{uploaded:?}");
+            assert_eq!(world.blobs.spools.get(), spools, "nothing spooled again");
+            assert_eq!(world.listed().len(), 1, "{uploaded:?}");
+            assert_eq!(
+                claim_of(&world.db, &subject_txid(&chain.beef), 0).unwrap(),
+                Some(digest_of("m-1"))
+            );
         }
     });
+}
+
+/// Inline (spooled by the hand-off) and uploaded alike: a second send on a
+/// payment already claimed is refused by name before anything is put at
+/// rest, announced or handed to the wallet.
+#[test]
+fn a_second_send_on_one_payment_is_refused_by_name_inline_and_uploaded() {
+    on_a_small_stack(|| {
+        for uploaded in [None, Some(UPLOADED)] {
+            let world = World::new();
+            let chain = chain_atomic_beef(10, 0);
+            block_on(send_into(&world, &chain, uploaded, true, "m-1", SPOOL));
+            let (spools, asked) = (world.blobs.spools.get(), world.arc.asked.get());
+            let refused = block_on(try_send_into(
+                &world,
+                &chain,
+                uploaded,
+                true,
+                "m-2",
+                "another/spool.beef",
+            ));
+            a_second_use_refused(refused, &chain);
+            assert_eq!(world.wallet.arguments.borrow().len(), 1, "{uploaded:?}");
+            assert_eq!(world.blobs.spools.get(), spools, "nothing put at rest");
+            assert_eq!(world.arc.asked.get(), asked, "nothing announced");
+            assert!(!world.has("another/spool.beef"));
+            let ids: Vec<String> = world.listed().into_iter().map(|(id, _)| id).collect();
+            assert_eq!(ids, ["m-1"], "{uploaded:?}");
+        }
+    });
+}
+
+/// A fee the wallet could not take in the request is deferred; the payment
+/// is claimed for its send all the same, at the verdict, in the batch that
+/// stores the row. A second send on it is refused and owes nothing more.
+#[test]
+fn a_deferred_fee_is_claimed_for_its_send_and_a_second_send_is_refused() {
+    on_a_small_stack(|| {
+        let world = World::new();
+        let chain = chain_atomic_beef(10, 0);
+        world.wallet.down.set(true);
+        let (_, first) = block_on(send_into(&world, &chain, None, true, "m-1", SPOOL));
+        assert_eq!(first.fee, Fee::Deferred);
+        assert_eq!(
+            claim_of(&world.db, &subject_txid(&chain.beef), 0).unwrap(),
+            Some(digest_of("m-1"))
+        );
+        world.wallet.down.set(false);
+        let refused = block_on(try_send_into(&world, &chain, None, true, "m-2", SPOOL));
+        a_second_use_refused(refused, &chain);
+        assert!(world.wallet.arguments.borrow().is_empty(), "nothing handed");
+        assert_eq!(world.ledger.rows().len(), 1, "one fee owed");
+        assert_eq!(world.listed().len(), 1);
+    });
+}
+
+/// The batch on an outpoint already claimed: the outpoint's primary key
+/// refuses it, and it stores nothing (refused by name). The first batch
+/// stores its claim and its row; the second is the payment of another send.
+#[test]
+fn the_outpoints_primary_key_refuses_a_second_claim() {
+    on_a_small_stack(|| {
+        let world = World::new();
+        let chain = chain_atomic_beef(10, 0);
+        let (judged_a, handed_a) = block_on(hand_into(
+            &world,
+            &chain,
+            Some(UPLOADED),
+            true,
+            "m-1",
+            SPOOL,
+        ))
+        .unwrap();
+        let (judged_b, handed_b) = block_on(hand_into(
+            &world,
+            &chain,
+            Some(UPLOADED),
+            true,
+            "m-2",
+            SPOOL,
+        ))
+        .unwrap();
+        assert_eq!(
+            row_into(&world, &judged_a, &handed_a, true, "m-1"),
+            Landed::Stored
+        );
+        assert_eq!(
+            row_into(&world, &judged_b, &handed_b, true, "m-2"),
+            Landed::Used
+        );
+        let ids: Vec<String> = world.listed().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, ["m-1"]);
+        assert_eq!(
+            claim_of(&world.db, &judged_a.txid, 0).unwrap(),
+            Some(digest_of("m-1"))
+        );
+    });
+}
+
+/// The claim's key is the outpoint: the txid and the output index the door
+/// judged. Another output of the same transaction is another payment.
+#[test]
+fn the_claim_is_keyed_by_the_judged_outpoint() {
+    let db = d1();
+    let txid = "ab".repeat(32);
+    let claim = |index: u32, digest: &str| {
+        db.execute(
+            FEE_CLAIM_SQL,
+            rusqlite::params![txid, index, digest, sender()],
+        )
+    };
+    assert_eq!(claim(0, "d1").unwrap(), 1);
+    assert_eq!(
+        claim(1, "d2").unwrap(),
+        1,
+        "another output, another payment"
+    );
+    assert!(claim(0, "d3").is_err(), "the same outpoint is claimed once");
+    assert_eq!(claim_of(&db, &txid, 0).unwrap(), Some("d1".to_string()));
+    assert_eq!(claim_of(&db, &txid, 1).unwrap(), Some("d2".to_string()));
+    assert_eq!(claim_of(&db, &txid, 2).unwrap(), None);
+}
+
+/// A row of a claimed send that collides with a stored message id fails the
+/// whole batch: the claim is not left behind for a send that stored nothing.
+#[test]
+fn a_claimed_batch_whose_row_is_a_duplicate_leaves_no_claim() {
+    let db = d1();
+    db.execute(
+        INSERT_MESSAGE_SQL,
+        rusqlite::params!["m-1", 1, sender(), RECIPIENT, "{}", Option::<String>::None],
+    )
+    .unwrap();
+    let txid = "cd".repeat(32);
+    let batch = db.unchecked_transaction().unwrap();
+    batch
+        .execute(FEE_CLAIM_SQL, rusqlite::params![txid, 0, "d", sender()])
+        .unwrap();
+    let row = batch.execute(
+        INSERT_CLAIMED_MESSAGE_SQL,
+        rusqlite::params!["m-1", 1, sender(), RECIPIENT, "{}", Option::<String>::None],
+    );
+    assert!(
+        row.is_err(),
+        "a duplicate message id fails the claimed batch"
+    );
+    drop(batch);
+    assert_eq!(claim_of(&db, &txid, 0).unwrap(), None);
+}
+
+/// The door's inline spool of one request (a slice that never pauses), as
+/// `payments::process_payment` hands it on (`Paid::spooled`).
+fn spooled_inline(world: &World, chain: &Chain) -> (Judged, String) {
+    let tx = json!({ "beef": base64::engine::general_purpose::STANDARD.encode(&chain.beef) });
+    let headers = headers(chain);
+    let clock = || 0u64;
+    let slices = Slices {
+        time: Slice {
+            clock: &clock,
+            millis: VERIFY_SLICE_MILLIS,
+        },
+        lookups: usize::MAX,
+        inputs: u64::MAX,
+        weight: u64::MAX,
+        work_units: rust_message_box::beef_door::work_units_per_input(),
+    };
+    let (judged, key) = block_on(judge_delivery_inline_at_rest(
+        &world.blobs,
+        &tx,
+        &delivery_output(),
+        FEE,
+        &sender(),
+        &wallet(SERVER_KEY),
+        Some(&headers),
+        &slices,
+        &relay(),
+        None,
+    ));
+    (judged.expect("valid"), key.expect("spooled"))
+}
+
+/// The hand-off of a payment the door spooled at `key`, for the send of
+/// `message_id`.
+fn hand_spooled(
+    world: &World,
+    chain: &Chain,
+    key: &str,
+    judged: &Judged,
+    message_id: &str,
+) -> Result<HandedOff, (Value, u16)> {
+    let tx = json!({ "beef": base64::engine::general_purpose::STANDARD.encode(&chain.beef) });
+    let payment = json!({ "tx": tx, "outputs": [delivery_output(), recipient_output()] });
+    let stored_rows = Rows(&world.db);
+    let digest = digest_of(message_id);
+    block_on(hand_off(
+        &seams!(world, stored_rows),
+        &Paid {
+            payment: &payment,
+            r2_key: None,
+            spooled: Some(key),
+            spool_key: "unused",
+            server_output: Some(&delivery_output()),
+            stamp: judged.stamp.as_ref(),
+            txid: Some(&judged.txid),
+            send: Some(&digest),
+            ids: &[message_id.to_string()],
+            recipients: &[RECIPIENT.to_string()],
+            mailboxes: None,
+            rows: true,
+            reader: &relay(),
+            now: NOW,
+        },
+    ))
+}
+
+/// A send that carries a fresh payment and a message id a stored row holds
+/// is the duplicate, answered before the wallet is handed anything: nothing
+/// announced, nothing spooled, nothing stored.
+#[test]
+fn a_fresh_payment_whose_message_id_is_held_is_the_duplicate_before_the_wallet() {
+    on_a_small_stack(|| {
+        for uploaded in [None, Some(UPLOADED)] {
+            let world = World::new();
+            block_on(send_into(
+                &world,
+                &chain_atomic_beef(10, 0),
+                None,
+                true,
+                "m-1",
+                SPOOL,
+            ));
+            let (handed, asked, spools) = (
+                world.wallet.arguments.borrow().len(),
+                world.arc.asked.get(),
+                world.blobs.spools.get(),
+            );
+            let fresh = chain_atomic_beef(10, 1);
+            let (_, again, landed) = block_on(try_send_into(
+                &world,
+                &fresh,
+                uploaded,
+                true,
+                "m-1",
+                "another/spool.beef",
+            ))
+            .expect("the duplicate's answer");
+            assert_eq!(again.fee, Fee::Duplicate, "{uploaded:?}");
+            assert_eq!(again.held.as_deref(), Some("m-1"));
+            assert_eq!(landed, Landed::Duplicate);
+            assert_eq!(
+                world.wallet.arguments.borrow().len(),
+                handed,
+                "the wallet is never asked"
+            );
+            assert_eq!(world.arc.asked.get(), asked, "nothing announced");
+            assert_eq!(world.blobs.spools.get(), spools, "nothing spooled");
+            assert_eq!(
+                claim_of(&world.db, &subject_txid(&fresh.beef), 0).unwrap(),
+                None,
+                "the fresh payment is not claimed"
+            );
+            assert_eq!(world.listed().len(), 1);
+        }
+    });
+}
+
+/// The subject is announced once the send's batch landed, never in the
+/// hand-off: a send refused at the batch (or by the wallet, or by the door
+/// before it) has announced nothing.
+#[test]
+fn the_subject_is_announced_after_the_batch_and_a_refused_send_announces_nothing() {
+    on_a_small_stack(|| {
+        let world = World::new();
+        let chain = chain_atomic_beef(10, 0);
+        let (judged, handed) =
+            block_on(hand_into(&world, &chain, None, true, "m-1", SPOOL)).expect("handed");
+        assert_eq!(
+            world.arc.asked.get(),
+            0,
+            "nothing announced before the batch"
+        );
+        assert_eq!(
+            row_into(&world, &judged, &handed, true, "m-1"),
+            Landed::Stored
+        );
+        assert_eq!(world.arc.asked.get(), 1, "announced once stored");
+        let row: Value = serde_json::from_str(&world.listed()[0].1).unwrap();
+        assert_eq!(
+            row["payment"]["announced"],
+            json!({ "accepted": true, "word": "ARC 200: SEEN_ON_NETWORK" }),
+            "the word on the row"
+        );
+
+        // A batch the claim's key refuses has announced nothing.
+        let world = World::new();
+        let (ja, ha) = block_on(hand_into(&world, &chain, None, true, "m-1", SPOOL)).unwrap();
+        let (jb, hb) =
+            block_on(hand_into(&world, &chain, None, true, "m-2", "spool/b.beef")).unwrap();
+        assert_eq!(row_into(&world, &ja, &ha, true, "m-1"), Landed::Stored);
+        assert_eq!(row_into(&world, &jb, &hb, true, "m-2"), Landed::Used);
+        assert_eq!(
+            world.arc.asked.get(),
+            1,
+            "the refused send announced nothing"
+        );
+
+        // The wallet refuses the payer's bytes: refused, nothing announced.
+        let world = World::new();
+        world.wallet.refuses.set(true);
+        let (body, status) =
+            block_on(hand_into(&world, &chain, None, true, "m-1", SPOOL)).expect_err("refused");
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (400, Some("ERR_INSUFFICIENT_PAYMENT"))
+        );
+        assert_eq!(world.arc.asked.get(), 0, "nothing announced");
+        assert!(world.listed().is_empty());
+        assert!(!world.has(SPOOL), "the spool goes");
+    });
+}
+
+/// A batch the store refuses as the duplicate, after the wallet took its
+/// fee: counted on the health figure.
+#[test]
+fn a_fee_taken_for_a_batch_refused_as_the_duplicate_is_counted() {
+    on_a_small_stack(|| {
+        let world = World::new();
+        let chain = chain_atomic_beef(10, 0);
+        let (ja, ha) = block_on(hand_into(&world, &chain, None, true, "m-1", SPOOL)).unwrap();
+        let (jb, hb) =
+            block_on(hand_into(&world, &chain, None, true, "m-2", "spool/b.beef")).unwrap();
+        assert_eq!(
+            world.wallet.arguments.borrow().len(),
+            2,
+            "the wallet asked for each"
+        );
+        assert_eq!(row_into(&world, &ja, &ha, true, "m-1"), Landed::Stored);
+        assert_eq!(row_into(&world, &jb, &hb, true, "m-2"), Landed::Used);
+        // The payment used is the stored send's outpoint: nothing is counted.
+        let figure = block_on(health_figure(&world.ledger)).unwrap();
+        assert_eq!(figure["ended"], 0, "{figure}");
+        assert_eq!(figure["owed"], 0, "{figure}");
+        assert!(!world.has("spool/b.beef"), "the refused send's spool goes");
+
+        // The duplicate on another outpoint: counted.
+        let world = World::new();
+        let other = chain_atomic_beef(11, 0);
+        assert_ne!(subject_txid(&other.beef), subject_txid(&chain.beef));
+        let (ja, ha) = block_on(hand_into(&world, &chain, None, true, "m-1", SPOOL)).unwrap();
+        let (jb, hb) =
+            block_on(hand_into(&world, &other, None, true, "m-1", "spool/b.beef")).unwrap();
+        assert_eq!(row_into(&world, &ja, &ha, true, "m-1"), Landed::Stored);
+        assert_eq!(row_into(&world, &jb, &hb, true, "m-1"), Landed::Duplicate);
+        let figure = block_on(health_figure(&world.ledger)).unwrap();
+        assert_eq!(figure["ended"], 1, "{figure}");
+        let last = figure["lastEnded"].as_str().unwrap();
+        assert!(
+            last.contains(&format!("{}:0", subject_txid(&other.beef))) && last.contains("refused"),
+            "{last}"
+        );
+    });
+}
+
+/// The fee the wallet did not take is written in the claim's batch, so a
+/// send that is refused leaves no fee owed (a second claim of one payment,
+/// the wallet down).
+#[test]
+fn a_refused_send_leaves_no_fee_owed_the_fee_lands_with_its_claim_and_rows() {
+    on_a_small_stack(|| {
+        let world = World::new();
+        world.wallet.down.set(true);
+        let chain = chain_atomic_beef(10, 0);
+        let (ja, ha) =
+            block_on(hand_into(&world, &chain, None, true, "m-1", "spool/a.beef")).unwrap();
+        let (jb, hb) =
+            block_on(hand_into(&world, &chain, None, true, "m-2", "spool/b.beef")).unwrap();
+        assert!(
+            world.ledger.rows().is_empty(),
+            "nothing owed before a batch"
+        );
+        assert_eq!(row_into(&world, &ja, &ha, true, "m-1"), Landed::Stored);
+        assert_eq!(row_into(&world, &jb, &hb, true, "m-2"), Landed::Used);
+        let owed: Vec<String> = world.ledger.rows().iter().map(|f| f.key.clone()).collect();
+        assert_eq!(owed, ["spool/a.beef"], "the stored send's fee alone");
+        assert!(!world.has("spool/b.beef"), "the refused send's bytes go");
+        let figure = block_on(health_figure(&world.ledger)).unwrap();
+        assert_eq!(
+            figure["ended"], 0,
+            "a deferral the wallet never took counts nothing"
+        );
+    });
+}
+
+/// Bytes the door spooled for this request go on every early return that
+/// stores nothing for them: the payment used, the same send again, the
+/// duplicate.
+#[test]
+fn the_doors_spool_goes_when_the_send_stores_nothing_for_it() {
+    on_a_small_stack(|| {
+        for (held, id) in [("another send", "m-1"), ("same", "m-1"), ("fresh", "m-0")] {
+            let world = World::new();
+            let chain = chain_atomic_beef(10, 0);
+            let (judged, key) = spooled_inline(&world, &chain);
+            assert!(world.has(&key));
+            match held {
+                "fresh" => {
+                    world
+                        .db
+                        .execute(
+                            INSERT_MESSAGE_SQL,
+                            rusqlite::params![
+                                id,
+                                1,
+                                sender(),
+                                RECIPIENT,
+                                "{}",
+                                Option::<String>::None
+                            ],
+                        )
+                        .unwrap();
+                }
+                _ => {
+                    let digest = if held == "same" {
+                        digest_of(id)
+                    } else {
+                        held.to_string()
+                    };
+                    world
+                        .db
+                        .execute(
+                            FEE_CLAIM_SQL,
+                            rusqlite::params![judged.txid, 0, digest, sender()],
+                        )
+                        .unwrap();
+                }
+            }
+            let answer = hand_spooled(&world, &chain, &key, &judged, id);
+            match held {
+                "another send" => assert_eq!(answer.unwrap_err().1, 409),
+                "same" => assert_eq!(answer.unwrap().fee, Fee::SameSend),
+                _ => assert_eq!(answer.unwrap().fee, Fee::Duplicate),
+            }
+            assert!(!world.has(&key), "{held}: the door's spool goes");
+            assert!(world.wallet.arguments.borrow().is_empty());
+        }
+    });
+}
+
+/// The batch's own decision (`storage::land_claimed`, the code the Worker
+/// runs over D1) on the relay's SQLite, a store whose failure carries no word
+/// of SQLite's: landed; the same send again; the payment used; the duplicate,
+/// told by reading the send's ids; the store failing. Each refused batch
+/// leaves nothing: no claim, no row, no fee owed.
+#[test]
+fn the_batchs_decision_runs_on_sqlite_and_reads_no_errors_text() {
+    let db = d1();
+    let store = Sqlite(&db);
+    let row = |id: &str, body: String| ClaimedRow {
+        message_id: id.to_string(),
+        box_id: 1,
+        recipient: RECIPIENT.to_string(),
+        body,
+        beef_key: None,
+    };
+    let claim = |txid: &str, send: &str| FeeClaim {
+        txid: txid.to_string(),
+        output_index: 0,
+        send: send.to_string(),
+    };
+    let owed = |key: &str| rust_message_box::handoff::OwedFee {
+        fee: DeferredFee {
+            key: key.to_string(),
+            etag: "e".into(),
+            txid: "aa".into(),
+            args: "{}".into(),
+            named: true,
+            attempts: 0,
+            next_at: NOW,
+        },
+        ended: None,
+    };
+    let announce = |key: &str| OwedAnnounce {
+        key: key.to_string(),
+        etag: "e".to_string(),
+        txid: "ab".repeat(32),
+        attempts: 0,
+        next_at: NOW + 60,
+    };
+    let land = |rows: &[ClaimedRow], claim: &FeeClaim, fee: &str| {
+        block_on(land_claimed(
+            &store,
+            &sender(),
+            rows,
+            claim,
+            Some(&owed(fee)),
+            Some(&announce(fee)),
+        ))
+    };
+    let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+
+    let first = [row("m-1", "{}".into()), row("m-2", "{}".into())];
+    assert_eq!(
+        land(&first, &claim(&a, "d1"), "k1").unwrap(),
+        Claimed::Stored
+    );
+    assert_eq!(count("SELECT COUNT(*) FROM messages"), 2);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM fee_internalize WHERE ended IS NULL"),
+        1
+    );
+
+    // The same send again: answered as it was; nothing new.
+    assert_eq!(
+        land(&first, &claim(&a, "d1"), "k1").unwrap(),
+        Claimed::Again
+    );
+    // Another send on the payment: refused; nothing written.
+    assert_eq!(
+        land(&[row("m-3", "{}".into())], &claim(&a, "d2"), "k2").unwrap(),
+        Claimed::Used
+    );
+    // A fresh payment, a held id: the duplicate, by the ids' read.
+    assert_eq!(
+        land(
+            &[row("m-4", "{}".into()), row("m-2", "{}".into())],
+            &claim(&b, "d3"),
+            "k3"
+        )
+        .unwrap(),
+        Claimed::Duplicate
+    );
+    // The store failing (a row past SQLite's bound, no claim, no held id):
+    // the store's error as it is.
+    let big = "x".repeat(D1_ROW_BYTES as usize + 1);
+    let failed = land(&[row("m-5", big)], &claim(&b, "d4"), "k4").unwrap_err();
+    assert_eq!(failed.to_string(), "the batch failed");
+
+    assert_eq!(
+        count("SELECT COUNT(*) FROM messages"),
+        2,
+        "no refused batch stored a row"
+    );
+    assert_eq!(count("SELECT COUNT(*) FROM fee_claims"), 1, "nor a claim");
+    assert_eq!(
+        count("SELECT COUNT(*) FROM fee_internalize"),
+        1,
+        "nor a fee owed"
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM announce_owed"),
+        1,
+        "nor an announcement owed: the stored send's alone"
+    );
 }
 
 // ---- the deferred internalize and its drain ----
@@ -990,7 +1996,7 @@ fn a_deferred_fee_of_100_000_links_is_sent_as_a_reference_and_recorded_on_the_ne
     let beef = chain.beef.clone();
     let sent = send(chain, None, true);
     assert_eq!(sent.handed.fee, Fee::Deferred);
-    let etag = sent.ledger.rows.borrow()[0].etag.clone();
+    let etag = sent.ledger.rows()[0].etag.clone();
 
     let drained = drain(&sent, NOW);
 
@@ -998,7 +2004,7 @@ fn a_deferred_fee_of_100_000_links_is_sent_as_a_reference_and_recorded_on_the_ne
     assert_eq!(arguments.len(), 1, "wallet-infra, once");
     the_argument_is_the_reference(&arguments[0], &sent.spool_key, beef.len(), &etag);
     assert_eq!(drained.settled, 1, "recorded on the next drain");
-    assert!(sent.ledger.rows.borrow().is_empty(), "the row is cleared");
+    assert!(sent.ledger.rows().is_empty(), "the row is cleared");
     // The recipient's row still names the bytes, so they stay.
     assert_eq!(sent.blobs.objects.borrow()[&sent.spool_key].0, beef);
     // And nothing is left to drain.
@@ -1014,7 +2020,7 @@ fn a_fee_over_8_mib_is_sent_as_a_reference_too_and_is_never_held() {
 
     let sent = send(chain, Some(UPLOADED), true);
     assert_eq!(sent.handed.fee, Fee::Deferred);
-    let etag = sent.ledger.rows.borrow()[0].etag.clone();
+    let etag = sent.ledger.rows()[0].etag.clone();
 
     let drained = drain(&sent, NOW);
 
@@ -1023,7 +2029,7 @@ fn a_fee_over_8_mib_is_sent_as_a_reference_too_and_is_never_held() {
     assert_eq!(arguments.len(), 1, "wallet-infra, once");
     the_argument_is_the_reference(&arguments[0], UPLOADED, size, &etag);
     assert_eq!(drained.settled, 1);
-    assert!(sent.ledger.rows.borrow().is_empty());
+    assert!(sent.ledger.rows().is_empty());
 }
 
 #[test]
@@ -1036,13 +2042,13 @@ fn a_fault_in_wallet_infra_leaves_the_fee_owed_and_the_message_delivered() {
 
     the_row_names_the_bytes_at_rest(&sent, &beef, &sent.spool_key);
     assert_eq!(sent.handed.fee, Fee::Deferred);
-    assert_eq!(sent.ledger.rows.borrow().len(), 1);
+    assert_eq!(sent.ledger.rows().len(), 1);
 
     // Still down at the drain: the row stays, counted and put off.
     let first = drain(&sent, NOW);
     assert_eq!((first.settled, first.put_off), (0, 1));
     let (attempts, next_at) = {
-        let rows = sent.ledger.rows.borrow();
+        let rows = sent.ledger.rows();
         (rows[0].attempts, rows[0].next_at)
     };
     assert_eq!(attempts, 1);
@@ -1052,14 +2058,14 @@ fn a_fault_in_wallet_infra_leaves_the_fee_owed_and_the_message_delivered() {
     // A second failure waits longer than the one before it.
     let second = drain(&sent, next_at);
     assert_eq!(second.put_off, 1);
-    let later = sent.ledger.rows.borrow()[0].next_at;
+    let later = sent.ledger.rows()[0].next_at;
     assert!(later - next_at > next_at - NOW, "the backoff grows");
-    assert_eq!(sent.ledger.rows.borrow()[0].attempts, 2);
+    assert_eq!(sent.ledger.rows()[0].attempts, 2);
 
     // wallet-infra is back: the fee is recorded and the row cleared.
     sent.wallet.down.set(false);
     assert_eq!(drain(&sent, later).settled, 1);
-    assert!(sent.ledger.rows.borrow().is_empty());
+    assert!(sent.ledger.rows().is_empty());
     let arguments = sent.wallet.arguments.borrow();
     assert_eq!(arguments.len(), 1, "wallet-infra answered once");
     assert!(arguments[0].get("beefAtRest").is_some(), "by reference");
@@ -1098,9 +2104,9 @@ fn a_fee_is_never_recorded_from_another_upload_at_its_key() {
     assert!(sent.wallet.arguments.borrow().is_empty());
     // 0.4.4 (R403-L1): the fee ends with its reason; 0.4.3 kept it owed and
     // retried it daily without end.
-    assert!(sent.ledger.rows.borrow().is_empty());
+    assert!(sent.ledger.rows().is_empty());
     assert_eq!(
-        sent.ledger.ended.borrow()[0],
+        sent.ledger.ended()[0],
         (
             UPLOADED.to_string(),
             "another upload is at the key".to_string()
@@ -1174,9 +2180,11 @@ fn a_re_sent_key_cannot_delete_an_object_a_stored_row_still_names() {
         assert_eq!(earlier.kept.as_deref(), Some(UPLOADED));
         assert_eq!(world.listed().len(), 1);
 
-        // The sender names the same key again, in a send no row and no fee
-        // of its own will name (the fee is recorded in the request).
-        let (_, second) = block_on(send_into(
+        // The sender names the same key again, in another send: its payment
+        // is claimed for the earlier send, so it is refused by name and
+        // nothing of it is handed on. A send that forgets what it named
+        // finds the earlier row naming the object.
+        let refused = block_on(try_send_into(
             &world,
             &chain,
             Some(UPLOADED),
@@ -1184,12 +2192,21 @@ fn a_re_sent_key_cannot_delete_an_object_a_stored_row_still_names() {
             "m-2",
             SPOOL,
         ));
-        assert_eq!((second.fee, second.kept.clone()), (Fee::Internalized, None));
+        a_second_use_refused(refused, &chain);
+        let unnamed = HandedOff {
+            payment: Value::Null,
+            fee: Fee::NotOwed,
+            kept: None,
+            owed: None,
+            held: None,
+            pending: None,
+            announce: None,
+        };
         let rows = Rows(&world.db);
         let deleted = block_on(forget_unnamed(
             &seams!(world, rows),
             0,
-            &second,
+            &unnamed,
             Some(UPLOADED),
             false,
         ));
@@ -1201,11 +2218,16 @@ fn a_re_sent_key_cannot_delete_an_object_a_stored_row_still_names() {
 }
 
 #[test]
-fn a_fee_recorded_for_a_re_sent_key_cannot_delete_the_object_either() {
+fn a_fee_recorded_for_a_named_key_cannot_delete_the_object_either() {
     on_a_small_stack(|| {
         let world = World::new();
         let chain = chain_atomic_beef(10, 0);
-        block_on(send_into(
+
+        // A send whose row names the upload, and wallet-infra down: the fee
+        // is deferred beside the row. (The same payment in a second send is
+        // refused by name.)
+        world.wallet.down.set(true);
+        let (_, first) = block_on(send_into(
             &world,
             &chain,
             Some(UPLOADED),
@@ -1213,11 +2235,10 @@ fn a_fee_recorded_for_a_re_sent_key_cannot_delete_the_object_either() {
             "m-1",
             SPOOL,
         ));
-
-        // The same key again, no row of its own, and wallet-infra down: the
-        // fee is deferred, recorded as one no row names.
-        world.wallet.down.set(true);
-        let (_, second) = block_on(send_into(
+        assert_eq!(first.fee, Fee::Deferred);
+        assert!(world.ledger.rows()[0].named);
+        world.wallet.down.set(false);
+        let refused = block_on(try_send_into(
             &world,
             &chain,
             Some(UPLOADED),
@@ -1225,8 +2246,9 @@ fn a_fee_recorded_for_a_re_sent_key_cannot_delete_the_object_either() {
             "m-2",
             SPOOL,
         ));
-        assert_eq!(second.fee, Fee::Deferred);
-        assert!(!world.ledger.rows.borrow()[0].named);
+        a_second_use_refused(refused, &chain);
+        assert_eq!(world.ledger.rows().len(), 1, "one fee owed");
+        world.wallet.down.set(true);
 
         // The drain records the fee. The earlier send's row still names the
         // object, whatever the fee's own row said.
@@ -1234,7 +2256,7 @@ fn a_fee_recorded_for_a_re_sent_key_cannot_delete_the_object_either() {
         let rows = Rows(&world.db);
         let drained = block_on(drain_fees(&seams!(world, rows), NOW, 10)).unwrap();
         assert_eq!(drained.settled, 1);
-        assert!(world.ledger.rows.borrow().is_empty());
+        assert!(world.ledger.rows().is_empty());
         assert!(world.has(UPLOADED), "the object is where the row says");
     });
 }
@@ -1454,6 +2476,10 @@ fn an_inline_payment_that_pauses_at_the_slice_resumes_to_the_same_verdict() {
                 server_output: Some(&delivery_output()),
                 stamp: None,
                 txid: Some(&whole.txid),
+                send: None,
+                ids: &[],
+                recipients: &[],
+                mailboxes: None,
                 rows: true,
                 reader: &relay(),
                 now: NOW,
@@ -1527,7 +2553,7 @@ fn a_paid_send_whose_broadcaster_answers_a_5xx_is_delivered_its_row_carries_the_
         assert_eq!(world.arc.asked.get(), 1, "announced in the send");
 
         // Owed, naming the bytes at rest.
-        let owed = world.ledger.announces.borrow().clone();
+        let owed = world.ledger.announces();
         assert_eq!(owed.len(), 1);
         assert_eq!(owed[0].0.key, spool_key);
         assert_eq!(owed[0].0.txid, subject_txid(&chain.beef));
@@ -1544,8 +2570,8 @@ fn a_paid_send_whose_broadcaster_answers_a_5xx_is_delivered_its_row_carries_the_
             }
         );
         assert_eq!(world.arc.asked.get(), 2);
-        assert_eq!(world.ledger.announces.borrow()[0].0.attempts, 1);
-        assert!(world.ledger.announces.borrow()[0].0.next_at > NOW);
+        assert_eq!(world.ledger.announces()[0].0.attempts, 1);
+        assert!(world.ledger.announces()[0].0.next_at > NOW);
 
         // Taken on a later pass: the debt is gone; the row still names the
         // bytes, so they stay.
@@ -1560,7 +2586,7 @@ fn a_paid_send_whose_broadcaster_answers_a_5xx_is_delivered_its_row_carries_the_
                 put_off: 0
             }
         );
-        assert!(world.ledger.announces.borrow().is_empty());
+        assert!(world.ledger.announces().is_empty());
         assert!(world.has(&spool_key), "the row names the bytes");
     });
 }
@@ -1572,14 +2598,16 @@ fn an_announcement_owed_keeps_its_bytes_when_no_row_names_them_and_lets_go_once_
         *world.arc.answer.borrow_mut() = Err("connection reset".to_string());
         let chain = chain_atomic_beef(3, 0);
         let spool_key = format!("{}/5b0c1f6e2d3a4c7b8e9f0a1b2c3d4e5f.beef", sender());
-        let (_, handed) = block_on(send_into(&world, &chain, None, false, "m-1", &spool_key));
+        let _ = block_on(send_into(&world, &chain, None, false, "m-1", &spool_key));
+        // Announced once the send was stored (0.8.12): the bytes spooled then,
+        // for the re-ask, and named by the announcement owed.
         assert_eq!(
-            handed.kept.as_deref(),
-            Some(spool_key.as_str()),
+            world.ledger.announces()[0].0.key,
+            spool_key,
             "kept for the re-ask"
         );
         assert_eq!(
-            handed.hint,
+            *world.hint.borrow(),
             Some(Hint {
                 accepted: false,
                 word: "no answer: connection reset".to_string()
@@ -1594,6 +2622,81 @@ fn an_announcement_owed_keeps_its_bytes_when_no_row_names_them_and_lets_go_once_
         let reasked = block_on(reask_announces(&seams!(world, stored_rows), NOW, 10)).unwrap();
         assert_eq!(reasked.accepted, 1);
         assert!(!world.has(&spool_key), "nothing names the bytes now");
+    });
+}
+
+/// The announcement is owed in the claim's batch, by the announcements owed
+/// the drain already asks again (`announce_owed`), and settled once it
+/// succeeds after the batch. A Worker that ends between the
+/// batch and the announcement leaves it owed, and the pass that exists
+/// (`reask_announces`) announces it later. Nothing is announced before the
+/// batch lands.
+#[test]
+fn the_announcement_is_owed_in_the_batch_and_a_worker_that_ends_after_it_leaves_it_owed() {
+    on_a_small_stack(|| {
+        let chain = chain_atomic_beef(3, 0);
+        for uploaded in [None, Some(UPLOADED)] {
+            // The Worker ends right after the batch.
+            let world = World::new();
+            world.ends_after_batch.set(true);
+            let (judged, handed) =
+                block_on(hand_into(&world, &chain, uploaded, true, "m-1", SPOOL)).unwrap();
+            assert_eq!(world.arc.asked.get(), 0, "nothing before the batch");
+            assert_eq!(
+                row_into(&world, &judged, &handed, true, "m-1"),
+                Landed::Stored
+            );
+            assert_eq!(world.arc.asked.get(), 0, "the Worker ended: {uploaded:?}");
+            let owed = world.ledger.announces();
+            let key = uploaded.unwrap_or(SPOOL);
+            assert_eq!(owed.len(), 1, "owed in the batch: {uploaded:?}");
+            assert_eq!(owed[0].0.key, key);
+            assert_eq!(owed[0].0.txid, subject_txid(&chain.beef));
+            assert!(world.has(key), "the owed announcement names the bytes");
+            // The pass that exists announces it.
+            let stored_rows = Rows(&world.db);
+            let seams = seams!(world, stored_rows);
+            let reasked = block_on(reask_announces(&seams, NOW + 3_600, 10)).unwrap();
+            assert_eq!(reasked.accepted, 1, "{uploaded:?}");
+            assert_eq!(world.arc.asked.get(), 1);
+            assert!(world.ledger.announces().is_empty());
+
+            // The Worker lives: announced after the batch and settled.
+            let world = World::new();
+            let (judged, handed) =
+                block_on(hand_into(&world, &chain, uploaded, true, "m-1", SPOOL)).unwrap();
+            assert_eq!(
+                row_into(&world, &judged, &handed, true, "m-1"),
+                Landed::Stored
+            );
+            assert_eq!(world.arc.asked.get(), 1);
+            assert!(world.ledger.announces().is_empty(), "settled: {uploaded:?}");
+
+            // A refused batch owes nothing.
+            let world = World::new();
+            let (ja, ha) =
+                block_on(hand_into(&world, &chain, uploaded, true, "m-1", SPOOL)).unwrap();
+            let (jb, hb) = block_on(hand_into(
+                &world,
+                &chain,
+                uploaded,
+                true,
+                "m-2",
+                "spool/b.beef",
+            ))
+            .unwrap();
+            world.ends_after_batch.set(true);
+            assert_eq!(row_into(&world, &ja, &ha, true, "m-1"), Landed::Stored);
+            world.ends_after_batch.set(false);
+            assert_eq!(row_into(&world, &jb, &hb, true, "m-2"), Landed::Used);
+            let owed: Vec<String> = world
+                .ledger
+                .announces()
+                .into_iter()
+                .map(|(a, _)| a.key)
+                .collect();
+            assert_eq!(owed, vec![key.to_string()], "the stored send's only");
+        }
     });
 }
 
@@ -1711,6 +2814,10 @@ fn bytes_replaced_between_the_verdict_and_the_hand_off_are_never_recorded_verifi
                 server_output: Some(&delivery_output()),
                 stamp: judged.stamp.as_ref(),
                 txid: Some(&judged.txid),
+                send: None,
+                ids: &[],
+                recipients: &[],
+                mailboxes: None,
                 rows: true,
                 reader: &relay(),
                 now: NOW,
@@ -1722,11 +2829,8 @@ fn bytes_replaced_between_the_verdict_and_the_hand_off_are_never_recorded_verifi
             (status, &body["code"]),
             (503, &json!("ERR_PAYMENT_CHANGED"))
         );
-        assert!(world.ledger.rows.borrow().is_empty(), "no fee owed");
-        assert!(
-            world.ledger.announces.borrow().is_empty(),
-            "nothing announced"
-        );
+        assert!(world.ledger.rows().is_empty(), "no fee owed");
+        assert!(world.ledger.announces().is_empty(), "nothing announced");
         assert_eq!(world.arc.asked.get(), 0);
         assert!(
             world.wallet.arguments.borrow().is_empty(),
@@ -1911,6 +3015,10 @@ fn a_135_mb_object_at_rest_is_named_without_a_byte_read_and_its_etag_never_chang
                 server_output: Some(&delivery_output()),
                 stamp: Some(&door),
                 txid: Some(&"ab".repeat(32)),
+                send: None,
+                ids: &[],
+                recipients: &[],
+                mailboxes: None,
                 rows: true,
                 reader: &relay(),
                 now: NOW,
@@ -1931,7 +3039,8 @@ fn a_135_mb_object_at_rest_is_named_without_a_byte_read_and_its_etag_never_chang
             "the reader beside the key"
         );
         assert_eq!(handed.fee, Fee::Deferred);
-        assert_eq!(world.ledger.rows.borrow()[0].etag, "uploaded");
+        // The fee owed, for the send's batch.
+        assert_eq!(handed.owed.as_ref().unwrap().fee.etag, "uploaded");
     });
 }
 
@@ -1981,13 +3090,13 @@ fn each_held_reason_ends_the_fee_and_the_health_figure_says_so() {
             fee_at("02a/transient.beef", "e1", &args, 0),
             fee_at("02a/last-try.beef", "e1", &args, FEE_ATTEMPTS_CEILING - 1),
         ] {
-            world.ledger.rows.borrow_mut().push(fee);
+            world.ledger.push(&fee);
         }
         world.wallet.down.set(true);
         let seams = seams!(world, rows);
         let drained = block_on(drain_fees(&seams, NOW, 10)).unwrap();
         assert_eq!((drained.settled, drained.put_off, drained.ended), (0, 1, 4));
-        let ended: HashMap<String, String> = world.ledger.ended.borrow().iter().cloned().collect();
+        let ended: HashMap<String, String> = world.ledger.ended().iter().cloned().collect();
         assert_eq!(ended["02a/other.beef"], "another upload is at the key");
         assert_eq!(ended["02a/gone.beef"], "the object is not in the store");
         assert_eq!(
@@ -2002,7 +3111,7 @@ fn each_held_reason_ends_the_fee_and_the_health_figure_says_so() {
             )
         );
         // The transient one is still owed, one attempt on.
-        let owed = world.ledger.rows.borrow().clone();
+        let owed = world.ledger.rows().clone();
         assert_eq!(owed.len(), 1);
         assert_eq!(
             (owed[0].key.as_str(), owed[0].attempts),
@@ -2012,13 +3121,22 @@ fn each_held_reason_ends_the_fee_and_the_health_figure_says_so() {
         let again = block_on(drain_fees(&seams, NOW + 86_400 * 2, 10)).unwrap();
         assert_eq!(again.ended, 0);
 
-        // No bucket named: ends at once too.
+        // No bucket named: ends at once too. (The ends so far happened
+        // earlier: `LAST_ENDED_SQL` orders by `updated_at`, in seconds.)
+        world
+            .db
+            .execute_batch(
+                "UPDATE fee_internalize SET updated_at = datetime('now', '-1 day') WHERE ended IS NOT NULL",
+            )
+            .unwrap();
         world.blobs.nameless.set(true);
         world.wallet.down.set(false);
         let nameless = block_on(drain_fees(&seams, NOW + 86_400 * 4, 10)).unwrap();
         assert_eq!(nameless.ended, 1);
+        // (Two ends in one second: the fee is named by its key.)
+        let ended: HashMap<String, String> = world.ledger.ended().iter().cloned().collect();
         assert_eq!(
-            world.ledger.ended.borrow().last().unwrap().1,
+            ended["02a/transient.beef"],
             "the deployment names no bucket for the reference"
         );
         world.blobs.nameless.set(false);
@@ -2046,7 +3164,7 @@ fn a_wallet_infra_that_cannot_read_the_bucket_is_named_and_no_fee_is_deferred_in
         struct Refusing(String);
         #[async_trait::async_trait(?Send)]
         impl FeeWallet for Refusing {
-            async fn internalize(&self, _args: &Value) -> Result<bool, String> {
+            async fn internalize(&self, _args: &Value) -> Result<WalletAnswer, String> {
                 Err(self.0.clone())
             }
         }
@@ -2078,11 +3196,8 @@ fn a_wallet_infra_that_cannot_read_the_bucket_is_named_and_no_fee_is_deferred_in
         let spool = format!("{}/5b0c1f6e2d3a4c7b8e9f0a1b2c3d4e5f.beef", sender());
         let (_, handed) = block_on(send_into(&world, &chain, None, true, "m-1", &spool));
         assert_eq!(handed.fee, Fee::Ended);
-        assert!(
-            world.ledger.rows.borrow().is_empty(),
-            "nothing owed into it"
-        );
-        assert!(world.ledger.ended.borrow()[0]
+        assert!(world.ledger.rows().is_empty(), "nothing owed into it");
+        assert!(world.ledger.ended()[0]
             .1
             .starts_with("not deferred: wallet-infra cannot read the relay's bucket"));
         assert_eq!(world.listed().len(), 1, "the message is delivered");

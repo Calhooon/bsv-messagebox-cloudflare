@@ -230,20 +230,8 @@ pub fn insert<S: MailboxSql>(
         });
     }
     let size = row.body.len() as u64;
-    let (rows_held, bytes_held) = counters(db)?;
-    if rows_held >= bounds.rows {
-        return Ok(Inserted::Full(Full {
-            resource: "messages".into(),
-            limit: bounds.rows,
-            held: rows_held,
-        }));
-    }
-    if bytes_held.saturating_add(size) > bounds.bytes {
-        return Ok(Inserted::Full(Full {
-            resource: "bytes".into(),
-            limit: bounds.bytes,
-            held: bytes_held,
-        }));
+    if let Some(full) = at_bound(db, size, bounds)? {
+        return Ok(Inserted::Full(full));
     }
     let at = sqlite_time(now_ms);
     db.run(
@@ -268,6 +256,39 @@ pub fn insert<S: MailboxSql>(
         &[size.into()],
     )?;
     Ok(Inserted::Stored)
+}
+
+/// E4's rule: a row of `size` bytes would pass the bound.
+fn at_bound<S: MailboxSql>(db: &S, size: u64, bounds: Bounds) -> Result<Option<Full>, String> {
+    let (rows_held, bytes_held) = counters(db)?;
+    if rows_held >= bounds.rows {
+        return Ok(Some(Full {
+            resource: "messages".into(),
+            limit: bounds.rows,
+            held: rows_held,
+        }));
+    }
+    if bytes_held.saturating_add(size) > bounds.bytes {
+        return Ok(Some(Full {
+            resource: "bytes".into(),
+            limit: bounds.bytes,
+            held: bytes_held,
+        }));
+    }
+    Ok(None)
+}
+
+/// Before a paid send (0.8.12): of `ids`, those the mailbox holds
+/// (`held_ids`), and whether a row of `size` bytes would pass the bound, by
+/// E4's rule. Nothing is written: a paid send's rows are D1 rows, stored with
+/// their claim, and are not counted toward the bound.
+pub fn check<S: MailboxSql>(
+    db: &S,
+    ids: &[String],
+    size: u64,
+    bounds: Bounds,
+) -> Result<(HashSet<String>, Option<Full>), String> {
+    Ok((held_ids(db, ids)?, at_bound(db, size, bounds)?))
 }
 
 /// The full mailbox's answer (section 4): HTTP 429 with the reference's
