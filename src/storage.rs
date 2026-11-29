@@ -1,6 +1,7 @@
 // D1 storage operations for message-box.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use worker::D1Database;
 
 use crate::d1::Query;
@@ -25,6 +26,49 @@ const LIST_MESSAGES_LIMIT: u32 = 100;
 pub const INSERT_MESSAGE_SQL: &str =
     "INSERT OR IGNORE INTO messages (message_id, message_box_id, sender, recipient, body, beef_key) \
      VALUES (?, ?, ?, ?, ?, ?)";
+
+/// The statement that stores a row of a send whose delivery fee is claimed
+/// (`Storage::insert_claimed`): the same columns as `INSERT_MESSAGE_SQL`,
+/// with no `OR IGNORE`, so a message id another send holds fails the batch
+/// and the claim beside it is not written either.
+pub const INSERT_CLAIMED_MESSAGE_SQL: &str =
+    "INSERT INTO messages (message_id, message_box_id, sender, recipient, body, beef_key) \
+     VALUES (?, ?, ?, ?, ?, ?)";
+
+/// The statement that claims a delivery-fee payment for one send (migration
+/// 0012): the outpoint the door judged, the send's digest and its sender. Its
+/// primary key, the outpoint, holds one claim per payment.
+pub const FEE_CLAIM_SQL: &str =
+    "INSERT INTO fee_claims (txid, output_index, send_digest, sender) VALUES (?, ?, ?, ?)";
+
+/// The digest of the send an outpoint is claimed for, when it is claimed.
+pub const FEE_CLAIMED_SQL: &str =
+    "SELECT send_digest FROM fee_claims WHERE txid = ? AND output_index = ?";
+
+/// Of `n` message ids, those a stored row holds, acknowledged or not (0.8.12):
+/// the ids `INSERT_CLAIMED_MESSAGE_SQL` cannot write again.
+pub fn held_ids_sql(n: usize) -> String {
+    format!(
+        "SELECT message_id FROM messages WHERE message_id IN ({})",
+        vec!["?"; n].join(", ")
+    )
+}
+
+/// The broadcaster's word on a stored row's payment (0.8.12): written once
+/// the send is stored, into the row by its message id and sender that
+/// carries the payment. Bound in order: the word (JSON), the id, the sender.
+pub const ANNOUNCED_ROWS_SQL: &str =
+    "UPDATE messages SET body = json_set(body, '$.payment.announced', json(?)) \
+     WHERE message_id = ? AND sender = ? AND json_type(body, '$.payment') = 'object'";
+
+/// A fee the wallet took for a send the store refused (0.8.12,
+/// `handoff::taken_for_refused`): a fee row ended at once with its reason,
+/// counted on the health figure, never due. Its key is `taken/<outpoint>/
+/// <digest>`, no object's. Bound in order: the key, the txid, the reason
+/// (`ended` and `last_error`).
+pub const TAKEN_FEE_SQL: &str =
+    "INSERT OR IGNORE INTO fee_internalize (key, etag, txid, args, named, attempts, next_at, ended, last_error) \
+     VALUES (?, '', ?, '{}', 0, 0, 0, ?, ?)";
 
 /// The statement that lists a recipient's box (`list_messages`): at most
 /// `LIST_MESSAGES_LIMIT` rows, as before, and of those the leading rows whose
@@ -295,6 +339,18 @@ impl crate::handoff::FeeLedger for D1Ledger<'_> {
         .await
     }
 
+    async fn taken(&self, key: &str, txid: &str, why: &str) -> Result<(), String> {
+        let why: String = why.chars().take(FEE_ERROR_CHARS).collect();
+        self.write(
+            Query::new(TAKEN_FEE_SQL)
+                .bind(key)
+                .bind(txid)
+                .bind(why.as_str())
+                .bind(why.as_str()),
+        )
+        .await
+    }
+
     async fn defer(&self, fee: &crate::handoff::DeferredFee) -> Result<(), String> {
         let q = Query::new(DEFER_FEE_SQL)
             .bind(fee.key.as_str())
@@ -464,6 +520,249 @@ pub struct D1Rows<'a> {
     pub db: &'a D1Database,
 }
 
+/// One row of a send whose delivery fee is claimed: what `insert_message`
+/// takes for one recipient, the sender aside.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaimedRow {
+    pub message_id: String,
+    pub box_id: i64,
+    pub recipient: String,
+    pub body: String,
+    pub beef_key: Option<String>,
+}
+
+/// What the batch of a claimed send did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Claimed {
+    /// The claim and every row landed.
+    Stored,
+    /// The outpoint is claimed for this send already: the same send again,
+    /// its rows landed then; nothing new is written.
+    Again,
+    /// The outpoint is claimed for another send: nothing is written.
+    Used,
+    /// A message id of the send is held by another row: nothing is written.
+    Duplicate,
+}
+
+/// A value bound to a statement of a claimed send's batch.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqlValue {
+    Text(String),
+    Int(i64),
+    Null,
+}
+
+/// One statement of a claimed send's batch and its values, in order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Statement {
+    pub sql: &'static str,
+    pub values: Vec<SqlValue>,
+}
+
+/// The store a claimed send's batch runs on (0.8.12): D1 in the Worker
+/// (`D1Claims`), a SQLite in the host tests. The decision on what the batch
+/// did is `land_claimed`'s, the same on both.
+#[async_trait::async_trait(?Send)]
+pub trait ClaimStore {
+    /// Run `statements` as one transaction: every one of them, or none.
+    async fn batch(&self, statements: &[Statement]) -> worker::Result<()>;
+    /// The digest of the send `txid:output_index` is claimed for
+    /// (`FEE_CLAIMED_SQL`).
+    async fn claimed_for(&self, txid: &str, output_index: u32) -> worker::Result<Option<String>>;
+    /// Of `ids`, those a stored row holds (`held_ids_sql`).
+    async fn held_ids(&self, ids: &[String]) -> worker::Result<Vec<String>>;
+}
+
+/// The batch of a send whose delivery fee is claimed (0.8.12): the claim
+/// (`FEE_CLAIM_SQL`), every row (`INSERT_CLAIMED_MESSAGE_SQL`), and the fee
+/// the wallet did not take in the request when there is one
+/// (`DEFER_FEE_SQL`, then `END_FEE_SQL` when it ends at once), and the
+/// announcement of the payer's transaction, owed until it succeeds after the
+/// batch (`OWE_ANNOUNCE_SQL`, the drain's `announce_owed`). One transaction:
+/// a send that is refused leaves no claim, no row, no fee and no
+/// announcement owed.
+pub fn claimed_batch(
+    sender: &str,
+    rows: &[ClaimedRow],
+    claim: &crate::handoff::FeeClaim,
+    owed: Option<&crate::handoff::OwedFee>,
+    announce: Option<&crate::handoff::OwedAnnounce>,
+) -> Vec<Statement> {
+    let text = |s: &str| SqlValue::Text(s.to_string());
+    let mut batch = Vec::with_capacity(rows.len() + 4);
+    batch.push(Statement {
+        sql: FEE_CLAIM_SQL,
+        values: vec![
+            text(&claim.txid),
+            SqlValue::Int(i64::from(claim.output_index)),
+            text(&claim.send),
+            text(sender),
+        ],
+    });
+    for row in rows {
+        batch.push(Statement {
+            sql: INSERT_CLAIMED_MESSAGE_SQL,
+            values: vec![
+                text(&row.message_id),
+                SqlValue::Int(row.box_id),
+                text(sender),
+                text(&row.recipient),
+                text(&row.body),
+                row.beef_key.as_deref().map_or(SqlValue::Null, text),
+            ],
+        });
+    }
+    if let Some(owed) = owed {
+        let fee = &owed.fee;
+        batch.push(Statement {
+            sql: DEFER_FEE_SQL,
+            values: vec![
+                text(&fee.key),
+                text(&fee.etag),
+                text(&fee.txid),
+                text(&fee.args),
+                SqlValue::Int(i64::from(fee.named)),
+                SqlValue::Int(i64::from(fee.attempts)),
+                SqlValue::Int(fee.next_at as i64),
+            ],
+        });
+        if let Some(why) = &owed.ended {
+            let why: String = why.chars().take(FEE_ERROR_CHARS).collect();
+            batch.push(Statement {
+                sql: END_FEE_SQL,
+                values: vec![text(&why), text(&why), text(&fee.key)],
+            });
+        }
+    }
+    if let Some(owed) = announce {
+        batch.push(Statement {
+            sql: OWE_ANNOUNCE_SQL,
+            values: vec![
+                text(&owed.key),
+                text(&owed.etag),
+                text(&owed.txid),
+                SqlValue::Int(owed.next_at as i64),
+                text("owed until the send is stored and announced"),
+            ],
+        });
+    }
+    batch
+}
+
+/// Store a send whose delivery fee is claimed (0.8.12): `claimed_batch`, in
+/// one transaction on `store`. The claim's primary key is the outpoint, so a
+/// second claim of one payment fails its batch; a row whose message id
+/// another row holds fails the batch too. A batch that failed is read back,
+/// never its error's text: the claim under this send's digest is the same
+/// send landed already (`Again`: the same send sent again, or this batch's
+/// own attempt that landed before its answer was lost); under another
+/// digest, another send's payment (`Used`); no claim
+/// and one of the send's message ids held, the duplicate. Anything else is
+/// the store's error, as it is.
+pub async fn land_claimed(
+    store: &dyn ClaimStore,
+    sender: &str,
+    rows: &[ClaimedRow],
+    claim: &crate::handoff::FeeClaim,
+    owed: Option<&crate::handoff::OwedFee>,
+    announce: Option<&crate::handoff::OwedAnnounce>,
+) -> worker::Result<Claimed> {
+    let failed = match store
+        .batch(&claimed_batch(sender, rows, claim, owed, announce))
+        .await
+    {
+        Ok(()) => return Ok(Claimed::Stored),
+        Err(e) => e,
+    };
+    match store.claimed_for(&claim.txid, claim.output_index).await? {
+        Some(held) if held == claim.send => return Ok(Claimed::Again),
+        Some(_) => return Ok(Claimed::Used),
+        None => {}
+    }
+    let ids: Vec<String> = rows.iter().map(|row| row.message_id.clone()).collect();
+    if store.held_ids(&ids).await?.is_empty() {
+        Err(failed)
+    } else {
+        Ok(Claimed::Duplicate)
+    }
+}
+
+/// The claimed send's batch on D1 (0.8.12): `D1Database::batch`, one
+/// transaction, under the bounded write retry; the reads under the read
+/// retry.
+pub struct D1Claims<'a> {
+    pub db: &'a D1Database,
+}
+
+#[async_trait::async_trait(?Send)]
+impl ClaimStore for D1Claims<'_> {
+    async fn batch(&self, statements: &[Statement]) -> worker::Result<()> {
+        let js = |value: &SqlValue| match value {
+            SqlValue::Text(s) => crate::d1::QVal::from(s.as_str()).to_js(),
+            SqlValue::Int(i) => crate::d1::QVal::from(*i).to_js(),
+            SqlValue::Null => crate::d1::QVal::Null.to_js(),
+        };
+        with_d1_write_retry(|| async {
+            let mut prepared = Vec::with_capacity(statements.len());
+            for statement in statements {
+                let values: Vec<wasm_bindgen::JsValue> = statement.values.iter().map(js).collect();
+                prepared.push(self.db.prepare(statement.sql).bind(&values)?);
+            }
+            self.db.batch(prepared).await.map(|_| ())
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn claimed_for(&self, txid: &str, output_index: u32) -> worker::Result<Option<String>> {
+        claim_of(self.db, txid, output_index).await
+    }
+
+    async fn held_ids(&self, ids: &[String]) -> worker::Result<Vec<String>> {
+        held_message_ids(self.db, ids).await
+    }
+}
+
+/// Of `ids`, those a stored row holds (`held_ids_sql`), read in chunks.
+async fn held_message_ids(db: &D1Database, ids: &[String]) -> worker::Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Row {
+        message_id: Option<String>,
+    }
+    let mut held = Vec::new();
+    for chunk in ids.chunks(90) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let sql = held_ids_sql(chunk.len());
+        let mut q = Query::new(&sql);
+        for id in chunk {
+            q = q.bind(id.as_str());
+        }
+        let rows: Vec<Row> = with_d1_read_retry(|| q.fetch_all(db)).await?;
+        held.extend(rows.into_iter().filter_map(|row| row.message_id));
+    }
+    Ok(held)
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaimRow {
+    send_digest: String,
+}
+
+/// The digest of the send `txid:output_index` is claimed for, by
+/// `FEE_CLAIMED_SQL`.
+async fn claim_of(
+    db: &D1Database,
+    txid: &str,
+    output_index: u32,
+) -> worker::Result<Option<String>> {
+    let q = Query::new(FEE_CLAIMED_SQL).bind(txid).bind(output_index);
+    let row: Option<ClaimRow> = with_d1_read_retry(|| q.fetch_optional(db)).await?;
+    Ok(row.map(|row| row.send_digest))
+}
+
 #[derive(Debug, Deserialize)]
 struct NamedRow {
     #[allow(dead_code)]
@@ -523,6 +822,32 @@ impl crate::handoff::RowRefs for D1Rows<'_> {
             .await
             .map_err(|e| e.to_string())?;
         Ok(row.is_some())
+    }
+
+    async fn claimed_for(&self, txid: &str, output_index: u32) -> Result<Option<String>, String> {
+        claim_of(self.db, txid, output_index)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn held_ids(&self, ids: &[String]) -> Result<Vec<String>, String> {
+        held_message_ids(self.db, ids)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn hint_rows(&self, ids: &[String], sender: &str, hint: &Value) -> Result<(), String> {
+        let hint = hint.to_string();
+        for id in ids {
+            let q = Query::new(ANNOUNCED_ROWS_SQL)
+                .bind(hint.as_str())
+                .bind(id.as_str())
+                .bind(sender);
+            with_d1_write_retry(|| q.execute(self.db))
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     async fn mint(&self, key: &str, deadline: u64) -> Result<(), String> {
@@ -710,6 +1035,27 @@ impl<'a> Storage<'a> {
         .bind(message_box_id);
         let found: Option<Held> = with_d1_read_retry(|| q.fetch_optional(self.db)).await?;
         Ok(found.is_some())
+    }
+
+    /// Store a send whose delivery fee is claimed (0.8.12): its rows, its
+    /// claim and the fee it owes in one D1 batch (`land_claimed`).
+    pub async fn insert_claimed(
+        &self,
+        sender: &str,
+        rows: &[ClaimedRow],
+        claim: &crate::handoff::FeeClaim,
+        owed: Option<&crate::handoff::OwedFee>,
+        announce: Option<&crate::handoff::OwedAnnounce>,
+    ) -> worker::Result<Claimed> {
+        land_claimed(
+            &D1Claims { db: self.db },
+            sender,
+            rows,
+            claim,
+            owed,
+            announce,
+        )
+        .await
     }
 
     /// Who a stored row by this message id is from and to, and its body.

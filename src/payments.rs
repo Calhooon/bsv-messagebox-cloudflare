@@ -28,11 +28,13 @@ use crate::handoff::{
 
 type RouteResult = (Value, u16);
 
-/// A payment the route has settled: each paid recipient's outputs, and what
-/// the hand-off made of the payment.
+/// A payment the route has settled: each paid recipient's outputs, what
+/// the hand-off made of the payment, and, when the door judged a delivery
+/// fee, the claim the send's rows are stored beside (0.8.12).
 pub struct Settled {
     pub outputs: HashMap<String, Value>,
     pub handed: HandedOff,
+    pub claim: Option<crate::handoff::FeeClaim>,
 }
 
 /// The door's verdict on a verified payment: what the delivery output pays
@@ -68,13 +70,25 @@ pub struct Judged {
 /// refuses every payment that owes a delivery fee. An object at rest that one
 /// request cannot finish reading is answered 503 `ERR_PAYMENT_PENDING` with
 /// its cursor saved; the same request again continues.
+///
+/// send: the send's digest (`handoff::send_digest`). A delivery-fee payment
+/// the door judged is claimed for that send (0.8.12): a payment claimed for
+/// another send is refused 409 `ERR_PAYMENT_USED`, and a send one of whose
+/// message ids (`fee_map`'s) a stored row holds is the duplicate, before
+/// anything is handed to the wallet; the claim the route stores beside the
+/// send's rows is returned in `Settled::claim`. Wherever a listing reads the
+/// hub's mailbox (`hub_store::PaidAsk`), `mailboxes` is asked too, before the
+/// wallet: the ids each recipient's mailbox holds, and under `sql` its bound.
+#[allow(clippy::too_many_arguments)]
 pub async fn process_payment(
     payment: &Value,
     r2_key: Option<&str>,
     fee_map: &[(String, String, i32)],
     delivery_fee: i32,
     sender_key: &str,
+    send: &str,
     env: &Env,
+    mailboxes: Option<&dyn crate::handoff::Mailboxes>,
 ) -> Result<Settled, RouteResult> {
     // Validate payment structure
     let missing_tx = || {
@@ -267,6 +281,8 @@ pub async fn process_payment(
         &uuid::Uuid::new_v4().simple().to_string(),
     );
     let arc = ArcAnnouncer::from_env(env);
+    let ids: Vec<String> = fee_map.iter().map(|(_, id, _)| id.clone()).collect();
+    let recipients: Vec<String> = fee_map.iter().map(|(to, _, _)| to.clone()).collect();
     let handed = hand_off(
         &Seams {
             blobs: &blobs,
@@ -286,6 +302,10 @@ pub async fn process_payment(
                 .and_then(|(_, judged)| judged.stamp.as_ref())
                 .or(measured.as_ref()),
             txid: judged.as_ref().map(|(_, judged)| judged.txid.as_str()),
+            send: judged.as_ref().map(|_| send),
+            ids: &ids,
+            recipients: &recipients,
+            mailboxes,
             rows: !fee_recipients.is_empty(),
             reader: &reader,
             now: worker::Date::now().as_millis() / 1000,
@@ -293,9 +313,23 @@ pub async fn process_payment(
     )
     .await?;
 
+    // The claim: the outpoint the door judged, for this send. The index is
+    // the one the door read (`delivery_remittance` refuses any other).
+    let claim = match &judged {
+        Some((server_output, judged)) => {
+            let (output_index, _, _) = delivery_remittance(server_output, sender_key)?;
+            Some(crate::handoff::FeeClaim {
+                txid: judged.txid.clone(),
+                output_index,
+                send: send.to_string(),
+            })
+        }
+        None => None,
+    };
     Ok(Settled {
         outputs: routed,
         handed,
+        claim,
     })
 }
 
@@ -594,6 +628,19 @@ fn door_error(error: DoorError) -> RouteResult {
             &format!("The payment's BEEF could not be read: {}", e),
         ),
         DoorError::Internal(e) => err(500, "ERR_INTERNAL", &e),
+        // The door's own (0.8.12): it judges the transaction written last.
+        DoorError::SubjectNotLast { subject, last } => (
+            json!({
+                "status": "error",
+                "code": "ERR_SUBJECT_NOT_LAST",
+                "description": format!(
+                    "This door judges the transaction written last: write the subject last. The Atomic prefix names {subject}; the transaction written last is {last}."
+                ),
+                "subject": subject,
+                "last": last,
+            }),
+            400,
+        ),
     }
 }
 
@@ -1512,6 +1559,67 @@ pub async fn forget_unnamed(
     crate::handoff::forget_unnamed(&seams, rows_naming, handed, r2_key, failed).await;
 }
 
+/// After a claimed send's batch landed (0.8.12, `handoff::after_stored`):
+/// the subject announced to the deployment's broadcaster, its word written
+/// into the rows that carry the payment, an announcement owed when it is not
+/// taken. Logged; the send's answer does not change.
+pub async fn after_stored(
+    env: &Env,
+    payment: &Value,
+    r2_key: Option<&str>,
+    handed: &crate::handoff::HandedOff,
+    ids: &[String],
+    sender: &str,
+) {
+    let Ok(db) = env.d1("DB") else {
+        return;
+    };
+    let blobs = crate::beef_upload::R2Store::new(env);
+    let wallet = WalletInfra { env };
+    let ledger = crate::storage::D1Ledger { db: &db };
+    let rows = crate::storage::D1Rows { db: &db };
+    let arc = ArcAnnouncer::from_env(env);
+    let seams = Seams {
+        blobs: &blobs,
+        wallet: &wallet,
+        ledger: &ledger,
+        rows: &rows,
+        announcer: arc.as_ref().map(|arc| arc as &dyn Announcer),
+    };
+    let stored = crate::handoff::Stored {
+        payment,
+        r2_key,
+        handed,
+        ids,
+        sender,
+        now: worker::Date::now().as_millis() / 1000,
+    };
+    if let Some(hint) = crate::handoff::after_stored(&seams, &stored).await {
+        worker::console_log!(
+            "TRACE_LAT send.announced accepted={} word={}",
+            hint.accepted,
+            hint.word
+        );
+    }
+}
+
+/// A fee the wallet took for a send whose batch the store refused (0.8.12,
+/// `handoff::taken_for_refused`): counted on the health figure.
+pub async fn taken_for_refused(
+    env: &Env,
+    handed: &crate::handoff::HandedOff,
+    claim: &crate::handoff::FeeClaim,
+    refused: &str,
+) {
+    let Ok(db) = env.d1("DB") else {
+        return;
+    };
+    let ledger = crate::storage::D1Ledger { db: &db };
+    if let Err(e) = crate::handoff::taken_for_refused(&ledger, handed, claim, refused).await {
+        worker::console_error!("AUDIT fee.taken FAILED: {e}");
+    }
+}
+
 /// The broadcaster a verified payment's subject is announced to (0.4.4,
 /// bsv-low #591 M2): an ARC named by the `ARC_URL` var, with the
 /// `ARC_API_KEY` secret as a bearer token when it is set. A deployment that
@@ -1655,8 +1763,42 @@ pub struct WalletInfra<'a> {
 
 #[async_trait::async_trait(?Send)]
 impl FeeWallet for WalletInfra<'_> {
-    async fn internalize(&self, args: &Value) -> Result<bool, String> {
+    async fn internalize(&self, args: &Value) -> Result<crate::handoff::WalletAnswer, String> {
         internalize_server_fee(args, self.env).await
+    }
+}
+
+/// The wallet's refusal of the payer's bytes, in its words, when the
+/// internalize call's own error is one (0.8.12): the relay's client words a
+/// JSON-RPC error answer as `TransportError("RPC error: JSON-RPC error
+/// <code>: <message>")` (bsv-middleware-cloudflare 0.7.8
+/// `src/client/storage.rs:555-560`, `src/client/json_rpc.rs:59-67`), and the
+/// code and the message are read from its start, never found elsewhere in
+/// it; the message is held to `handoff::payer_refusal`. Only this call's
+/// error is read: the handshake's never is a refusal.
+pub fn wallet_refusal(e: &bsv_middleware_cloudflare::AuthCloudflareError) -> Option<String> {
+    let bsv_middleware_cloudflare::AuthCloudflareError::TransportError(text) = e else {
+        return None;
+    };
+    let (code, message) = text
+        .strip_prefix("RPC error: JSON-RPC error ")?
+        .split_once(": ")?;
+    let code: i32 = code.parse().ok()?;
+    crate::handoff::payer_refusal(code, message).then(|| message.to_string())
+}
+
+/// What an answer of the internalize call says (0.8.12): `accepted: true`
+/// records the fee, and `accepted: false` is the wallet's own refusal (400
+/// in the request; the fee ends, counted, at the drain). An answer with no
+/// boolean `accepted` is no verdict the relay can read: the fee is
+/// deferred, or put off at the drain.
+pub fn answer_of(result: &Value) -> Result<crate::handoff::WalletAnswer, String> {
+    match result.get("accepted").and_then(Value::as_bool) {
+        Some(true) => Ok(crate::handoff::WalletAnswer::Accepted),
+        Some(false) => Ok(crate::handoff::WalletAnswer::Refused(
+            "wallet-infra answered accepted: false".to_string(),
+        )),
+        None => Err("wallet-infra's answer carries no boolean `accepted`".to_string()),
     }
 }
 
@@ -1664,7 +1806,10 @@ impl FeeWallet for WalletInfra<'_> {
 /// `args` is the whole argument, `tx` or `beefAtRest` beside the output, the
 /// description and the labels (`handoff::internalize_inline`,
 /// `handoff::internalize_at_rest`).
-async fn internalize_server_fee(args: &Value, env: &Env) -> Result<bool, String> {
+async fn internalize_server_fee(
+    args: &Value,
+    env: &Env,
+) -> Result<crate::handoff::WalletAnswer, String> {
     let private_key = server_private_key(env)?;
     let storage_url = env
         .var("WALLET_STORAGE_URL")
@@ -1685,15 +1830,13 @@ async fn internalize_server_fee(args: &Value, env: &Env) -> Result<bool, String>
         "identityKey": identity_key
     });
 
-    let result = client
-        .internalize_action(auth, args.clone())
-        .await
-        .map_err(|e| format!("Internalize failed: {}", e))?;
-
-    Ok(result
-        .get("accepted")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false))
+    match client.internalize_action(auth, args.clone()).await {
+        Ok(result) => answer_of(&result),
+        Err(e) => match wallet_refusal(&e) {
+            Some(words) => Ok(crate::handoff::WalletAnswer::Refused(words)),
+            None => Err(format!("Internalize failed: {}", e)),
+        },
+    }
 }
 
 fn err(status: u16, code: &str, description: &str) -> RouteResult {
@@ -1708,6 +1851,139 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use serde_json::json;
+
+    // ---- the wallet's answer (0.8.12) ----
+
+    /// The error the relay's client hands back for a wallet storage server
+    /// that answered the call with a JSON-RPC error: its own words
+    /// (bsv-middleware-cloudflare `client/storage.rs`, "RPC error: " over
+    /// `JsonRpcError`'s Display, as a `TransportError`).
+    fn rpc(code: i32, message: &str) -> bsv_middleware_cloudflare::AuthCloudflareError {
+        let error = bsv_middleware_cloudflare::client::JsonRpcError {
+            code: Some(code),
+            message: Some(message.to_string()),
+            data: None,
+            name: None,
+        };
+        bsv_middleware_cloudflare::AuthCloudflareError::TransportError(format!(
+            "RPC error: {}",
+            error
+        ))
+    }
+
+    // What is the wallet's refusal of the payer's bytes, and what is the
+    // host's own, code by code and message by message (wallet-infra v0.7.9's
+    // messages on `internalizeAction`).
+    #[test]
+    fn only_the_payers_bytes_are_refused_and_every_other_answer_is_the_hosts() {
+        let refusals = [
+            "Failed to parse AtomicBEEF: unexpected end of input",
+            "BEEF is not AtomicBEEF (missing atomic_txid)",
+            "BEEF structure is invalid: missing inputs or broken proof chain",
+            "Could not find transaction aa in AtomicBEEF",
+            "Transaction aa is txid-only in BEEF",
+            "The tx parameter must be valid AtomicBEEF",
+            "internalize: the local script check refuses aa: clean stack",
+            "the BEEF at rest is refused at offset 9: Malformed (bad varint)",
+            "the BEEF at rest is refused at offset 9: input 0 of aa does not spend (clean stack)",
+            "the BEEF at rest is not AtomicBEEF (no subject prefix)",
+            "the BEEF at rest names a txid-only subject",
+        ];
+        for message in refusals {
+            assert_eq!(
+                wallet_refusal(&rpc(-32602, message)).as_deref(),
+                Some(message),
+                "a refusal: {message}"
+            );
+        }
+        let hosts = [
+            // Its header source disagreeing with the door that verified the
+            // same roots: the host's, never the payer's.
+            "Invalid merkle root ab at height 9",
+            "the BEEF at rest is refused at offset 9: RootNotCarried (RootNotCarried { height: 9, root: ab })",
+            // Its bounds and its lack of a tip.
+            "Not judged: this payment is 700000 bytes, and this host reads at most 614400 bytes of a payment",
+            "the BEEF is too large to process",
+            "the BEEF at rest is declined at offset 9: aa cannot be judged without the mining tip (lock time); not judged invalid",
+            "RPC parameter nesting exceeds 64 levels",
+            // Its bucket and its records.
+            "beefAtRest: no bucket is bound here for bytes at rest (BEEF_AT_REST)",
+            "beefAtRest: bucket a is not bound here (this Worker reads b)",
+            "beefAtRest: no object at 02aa/x.beef",
+            "Target transaction of internalizeAction has invalid status: Failed",
+            "Transaction aa rejected by network (double-spend): x",
+            "Transaction aa rejected by network (invalid tx): x",
+            // The arguments the relay wrote.
+            "Unknown protocol: x",
+            "Output index 7 is out of range (transaction has 2 outputs)",
+            "Wallet payment at index 0 missing paymentRemittance",
+            "The outputs parameter must be unique outputIndex values",
+            "missing field `outputs`",
+            "internalizeAction requires authentication",
+        ];
+        for message in hosts {
+            assert_eq!(
+                wallet_refusal(&rpc(-32602, message)),
+                None,
+                "the host's: {message}"
+            );
+        }
+        // Every other code: its fault (-32603), a lookup (-32001, which the
+        // internalize call does not answer; the handshake's settings row).
+        for code in [-32603, -32001, -32600, -32700, 500] {
+            assert_eq!(
+                wallet_refusal(&rpc(code, "BEEF is not AtomicBEEF")),
+                None,
+                "{code}"
+            );
+        }
+        // Anchored at the start of the call's own error: a code found
+        // elsewhere in the text, a JSON-RPC error with no code, and every
+        // error that is not the server's answer are no refusal.
+        use bsv_middleware_cloudflare::AuthCloudflareError as E;
+        for other in [
+            E::TransportError(
+                "Header error: RPC error: JSON-RPC error -32602: BEEF is not AtomicBEEF".into(),
+            ),
+            E::TransportError(
+                "RPC error: JSON-RPC error (TypeError): BEEF is not AtomicBEEF".into(),
+            ),
+            E::TransportError("Storage server returned 400: BEEF is not AtomicBEEF".into()),
+            E::TransportError("Fetch error: connection refused".into()),
+            E::SerializationError("Failed to parse RPC response: x".into()),
+        ] {
+            assert_eq!(wallet_refusal(&other), None, "{other}");
+        }
+    }
+
+    // Only `accepted: true` records a fee; an answer with no boolean
+    // `accepted` is no verdict: an outage, deferred in the request and put
+    // off at the drain.
+    #[test]
+    fn an_answer_with_no_boolean_accepted_is_no_verdict() {
+        assert_eq!(
+            answer_of(&json!({ "accepted": true })),
+            Ok(crate::handoff::WalletAnswer::Accepted)
+        );
+        for answer in [json!({}), json!({ "accepted": "true" }), json!(null)] {
+            assert!(answer_of(&answer).is_err(), "{answer}");
+        }
+    }
+
+    // The wallet's explicit `accepted: false` is its refusal: 400 in the
+    // request, the fee ended and counted at the drain. Only an answer with no
+    // boolean `accepted` is an outage.
+    #[test]
+    fn an_explicit_accepted_false_is_the_wallets_refusal() {
+        assert!(
+            matches!(
+                answer_of(&json!({ "accepted": false })),
+                Ok(crate::handoff::WalletAnswer::Refused(_))
+            ),
+            "{:?}",
+            answer_of(&json!({ "accepted": false }))
+        );
+    }
 
     const KEY1: &str = "028d37b941208cd6b8a4c28288eda5f2f16c2b3ab0fcb6d13c18b47fe37b971fc1";
     const KEY2: &str = "038d37b941208cd6b8a4c28288eda5f2f16c2b3ab0fcb6d13c18b47fe37b971fc1";

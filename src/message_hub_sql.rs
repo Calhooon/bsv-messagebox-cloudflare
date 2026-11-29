@@ -103,6 +103,7 @@ impl DurableObject for MessageHubSql {
             "/internal/mailbox/context" if post => self.handle_context(&mut req).await,
             "/internal/mailbox/insert" if post => self.handle_insert(&mut req).await,
             "/internal/mailbox/list" if post => self.handle_list(&mut req).await,
+            "/internal/mailbox/check" if post => self.handle_check(&mut req).await,
             "/internal/mailbox/ack" if post => self.handle_ack(&mut req).await,
             "/internal/mailbox/permissions-forget" if post => {
                 self.handle_permissions_forget(&mut req).await
@@ -171,6 +172,14 @@ struct ListBody {
     legacy: bool,
     #[serde(default)]
     against: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckBody {
+    identity: String,
+    message_ids: Vec<String>,
+    bytes: u64,
 }
 
 #[derive(Deserialize)]
@@ -392,6 +401,29 @@ impl MessageHubSql {
             crate::handoff::LIST_INLINE_BYTES,
         );
         answer(json!({ "messages": merged }))
+    }
+
+    /// Before a paid send (0.8.12): of the send's ids to this identity, those
+    /// the mailbox holds, and the full mailbox's answer when a row of
+    /// `bytes` would pass its bound (`mailbox::check`). Nothing is written: a
+    /// paid send's rows are D1 rows with their claim.
+    async fn handle_check(&self, req: &mut Request) -> Result<Response> {
+        let b: CheckBody = match req.json().await {
+            Ok(b) => b,
+            Err(e) => return refuse(400, format!("check body: {e}")),
+        };
+        if !self.has_mailbox() {
+            return answer(json!({ "held": [], "full": null }));
+        }
+        if let Err(e) = self.ready(&b.identity) {
+            return refuse(500, e);
+        }
+        let (held, full) = match mailbox::check(&self.sql, &b.message_ids, b.bytes, Bounds::RULED) {
+            Ok(c) => c,
+            Err(e) => return refuse(500, format!("mailbox check: {e}")),
+        };
+        let full = full.map(|full| mailbox::full_answer(&full, &b.identity).0);
+        answer(json!({ "held": held.into_iter().collect::<Vec<_>>(), "full": full }))
     }
 
     async fn handle_ack(&self, req: &mut Request) -> Result<Response> {
@@ -765,6 +797,39 @@ pub(crate) struct MailboxSendStore<'a, 'db> {
     /// The box of the send (one box per send; `insert_message` carries the
     /// D1 box's id, which the mailbox does not use).
     pub(crate) message_box: String,
+    /// The length of the text an unpaid row of this send stores in the
+    /// mailbox: what its bound is asked of before a paid send (0.8.12).
+    pub(crate) row_bytes: u64,
+}
+
+/// The recipients' mailboxes as a paid send asks them before the wallet
+/// (0.8.12, `handoff::Mailboxes`): one hop per recipient to its hub's
+/// `/internal/mailbox/check`, which writes nothing. `bound` when the hub's
+/// mailbox stores the sends (`sql`); under `kv-drain` only the ids it holds
+/// are read.
+pub(crate) struct HubMailboxes<'a> {
+    pub(crate) env: &'a Env,
+    pub(crate) row_bytes: u64,
+    pub(crate) bound: bool,
+}
+
+#[async_trait::async_trait(?Send)]
+impl crate::handoff::Mailboxes for HubMailboxes<'_> {
+    async fn check(
+        &self,
+        recipient: &str,
+        ids: &[String],
+    ) -> std::result::Result<crate::handoff::BoxCheck, String> {
+        let v = post_with_retry(
+            self.env,
+            recipient,
+            "/internal/mailbox/check",
+            json!({ "identity": recipient, "messageIds": ids, "bytes": self.row_bytes }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        crate::handoff::BoxCheck::from_hub(&v, self.bound)
+    }
 }
 
 impl SendStore for MailboxSendStore<'_, '_> {
@@ -800,10 +865,77 @@ impl SendStore for MailboxSendStore<'_, '_> {
         fee_map: &[(String, String, i32)],
         delivery_fee: i32,
         sender: &str,
+        send: &str,
     ) -> std::result::Result<crate::payments::Settled, (Value, u16)> {
+        // Before the wallet is asked, each recipient's mailbox (0.8.12): an
+        // id it holds is the duplicate, a box at its bound its 429; nothing
+        // charged, nothing stored.
+        let mailboxes = HubMailboxes {
+            env: self.worker.env,
+            row_bytes: self.row_bytes,
+            bound: true,
+        };
+        crate::payments::process_payment(
+            payment,
+            r2_key,
+            fee_map,
+            delivery_fee,
+            sender,
+            send,
+            self.worker.env,
+            Some(&mailboxes),
+        )
+        .await
+    }
+
+    /// A send whose delivery fee is claimed stays a D1 send on this path
+    /// (0.8.12), as a paid row does: its rows and the claim are one D1 batch,
+    /// each row in the recipient's D1 box; the hub's legacy merge lists them.
+    async fn insert_claimed(
+        &self,
+        sender: &str,
+        rows: &[crate::storage::ClaimedRow],
+        claim: &crate::handoff::FeeClaim,
+        owed: Option<&crate::handoff::OwedFee>,
+        announce: Option<&crate::handoff::OwedAnnounce>,
+    ) -> Result<crate::storage::Claimed> {
+        let mut in_d1 = Vec::with_capacity(rows.len());
+        for row in rows {
+            let box_id = self
+                .worker
+                .store
+                .get_or_create_message_box(&row.recipient, &self.message_box)
+                .await?;
+            in_d1.push(crate::storage::ClaimedRow {
+                box_id,
+                ..row.clone()
+            });
+        }
         self.worker
-            .settle(payment, r2_key, fee_map, delivery_fee, sender)
+            .insert_claimed(sender, &in_d1, claim, owed, announce)
             .await
+    }
+
+    async fn after_stored(
+        &self,
+        payment: &Value,
+        r2_key: Option<&str>,
+        handed: &crate::handoff::HandedOff,
+        ids: &[String],
+        sender: &str,
+    ) {
+        self.worker
+            .after_stored(payment, r2_key, handed, ids, sender)
+            .await
+    }
+
+    async fn taken_for_refused(
+        &self,
+        handed: &crate::handoff::HandedOff,
+        claim: &crate::handoff::FeeClaim,
+        refused: &str,
+    ) {
+        self.worker.taken_for_refused(handed, claim, refused).await
     }
 
     async fn get_or_create_message_box(&self, _recipient: &str, _message_box: &str) -> Result<i64> {

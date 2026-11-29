@@ -54,7 +54,7 @@ use crate::beef_upload;
 use crate::fcm;
 use crate::handoff::HandedOff;
 use crate::payments;
-use crate::storage::{SendContext, Storage};
+use crate::storage::{Claimed, ClaimedRow, SendContext, Storage};
 use crate::validation::ValidatedSendMessage;
 
 /// Per-recipient success record (matches the HTTP response `results[]`
@@ -334,6 +334,8 @@ pub(crate) trait SendStore {
     ) -> worker::Result<SendContext>;
     /// The sender's budget for the window; `Err` is the refusal's answer.
     async fn charge(&self, sender: &str, unjudged: u64) -> Result<(), (Value, u16)>;
+    /// `send` is the send's digest (`handoff::send_digest`): a delivery-fee
+    /// payment the door judged is claimed for it (0.8.12).
     async fn settle(
         &self,
         payment: &Value,
@@ -341,7 +343,38 @@ pub(crate) trait SendStore {
         fee_map: &[(String, String, i32)],
         delivery_fee: i32,
         sender: &str,
+        send: &str,
     ) -> Result<payments::Settled, (Value, u16)>;
+    /// Store every row of a send whose delivery fee is claimed, the claim,
+    /// and the fee it owes, in one batch (0.8.12, `Storage::insert_claimed`):
+    /// all or none.
+    async fn insert_claimed(
+        &self,
+        sender: &str,
+        rows: &[ClaimedRow],
+        claim: &crate::handoff::FeeClaim,
+        owed: Option<&crate::handoff::OwedFee>,
+        announce: Option<&crate::handoff::OwedAnnounce>,
+    ) -> worker::Result<Claimed>;
+    /// After a claimed send's batch landed (0.8.12,
+    /// `payments::after_stored`): the subject announced, its word on the
+    /// rows. Never before.
+    async fn after_stored(
+        &self,
+        payment: &Value,
+        r2_key: Option<&str>,
+        handed: &HandedOff,
+        ids: &[String],
+        sender: &str,
+    );
+    /// A fee the wallet took for a send whose batch the store refused
+    /// (0.8.12, `payments::taken_for_refused`): counted on the health figure.
+    async fn taken_for_refused(
+        &self,
+        handed: &HandedOff,
+        claim: &crate::handoff::FeeClaim,
+        refused: &str,
+    );
     async fn get_or_create_message_box(
         &self,
         recipient: &str,
@@ -411,6 +444,9 @@ impl Insert {
 pub(crate) struct WorkerStore<'a, 'db> {
     pub(crate) env: &'a Env,
     pub(crate) store: &'a Storage<'db>,
+    /// What a paid send asks each recipient's hub mailbox before the wallet
+    /// (0.8.12, `HubStore::paid_ask`): under `kv-drain`, the ids it holds.
+    pub(crate) paid_ask: crate::hub_store::PaidAsk,
 }
 
 /// The sender's budget for the window on D1 (`send_budget`), the D1 path's
@@ -465,8 +501,65 @@ impl SendStore for WorkerStore<'_, '_> {
         fee_map: &[(String, String, i32)],
         delivery_fee: i32,
         sender: &str,
+        send: &str,
     ) -> Result<payments::Settled, (Value, u16)> {
-        payments::process_payment(payment, r2_key, fee_map, delivery_fee, sender, self.env).await
+        // Under `kv-drain` a listing merges the rows the recipient's hub
+        // still holds, by id (0.8.12): each recipient's mailbox is asked for
+        // the send's ids before the wallet, and an id it holds is the
+        // duplicate. Its bound is not asked: no send stores a row there.
+        let held_at_hub = (self.paid_ask == crate::hub_store::PaidAsk::Held).then_some(
+            crate::message_hub_sql::HubMailboxes {
+                env: self.env,
+                row_bytes: 0,
+                bound: false,
+            },
+        );
+        payments::process_payment(
+            payment,
+            r2_key,
+            fee_map,
+            delivery_fee,
+            sender,
+            send,
+            self.env,
+            held_at_hub
+                .as_ref()
+                .map(|m| m as &dyn crate::handoff::Mailboxes),
+        )
+        .await
+    }
+
+    async fn insert_claimed(
+        &self,
+        sender: &str,
+        rows: &[ClaimedRow],
+        claim: &crate::handoff::FeeClaim,
+        owed: Option<&crate::handoff::OwedFee>,
+        announce: Option<&crate::handoff::OwedAnnounce>,
+    ) -> worker::Result<Claimed> {
+        self.store
+            .insert_claimed(sender, rows, claim, owed, announce)
+            .await
+    }
+
+    async fn after_stored(
+        &self,
+        payment: &Value,
+        r2_key: Option<&str>,
+        handed: &HandedOff,
+        ids: &[String],
+        sender: &str,
+    ) {
+        payments::after_stored(self.env, payment, r2_key, handed, ids, sender).await
+    }
+
+    async fn taken_for_refused(
+        &self,
+        handed: &HandedOff,
+        claim: &crate::handoff::FeeClaim,
+        refused: &str,
+    ) {
+        payments::taken_for_refused(self.env, handed, claim, refused).await
     }
 
     async fn get_or_create_message_box(
@@ -585,7 +678,9 @@ pub(crate) fn retry_after(body: &Value, status: u16) -> Option<&'static str> {
 ///
 /// The store is the router's (0.8.1, `hub_store`): under `HUB_STORE = "sql"`
 /// the rows land in each recipient hub's mailbox (`MailboxSendStore`); under
-/// `kv` (the default) and `kv-drain` they land in D1 as before. A refused
+/// `kv` (the default) and `kv-drain` they land in D1 as before (under
+/// `kv-drain` a paid send asks each recipient's hub mailbox for the ids it
+/// holds first, `HubStore::paid_ask`). A refused
 /// `HUB_STORE` stores nothing and answers its typed 500.
 pub async fn process_send(
     validated: ValidatedSendMessage,
@@ -593,8 +688,10 @@ pub async fn process_send(
     env: &Env,
     store: &Storage<'_>,
 ) -> Sent {
-    use crate::hub_store::{refused_boot_answer, HubStore, StorePath};
-    match HubStore::from_env(env).map(HubStore::send_path) {
+    use crate::hub_store::{refused_boot_answer, HubStore, PaidAsk, StorePath};
+    let hub = HubStore::from_env(env);
+    let paid_ask = hub.clone().map_or(PaidAsk::Nothing, HubStore::paid_ask);
+    match hub.map(HubStore::send_path) {
         Err(value) => {
             let (body, status) = refused_boot_answer(&value);
             Sent {
@@ -604,12 +701,24 @@ pub async fn process_send(
         }
         Ok(StorePath::Mailbox) => {
             let mailbox = crate::message_hub_sql::MailboxSendStore {
-                worker: WorkerStore { env, store },
+                worker: WorkerStore {
+                    env,
+                    store,
+                    paid_ask,
+                },
                 message_box: validated.message_box.clone(),
+                row_bytes: crate::handoff::stored_body(&validated.body, None).len() as u64,
             };
             store_send(validated, sender_key, &mailbox).await
         }
-        Ok(_) => store_send(validated, sender_key, &WorkerStore { env, store }).await,
+        Ok(_) => {
+            let worker = WorkerStore {
+                env,
+                store,
+                paid_ask,
+            };
+            store_send(validated, sender_key, &worker).await
+        }
     }
 }
 
@@ -708,6 +817,15 @@ async fn store_rows<S: SendStore>(
         .collect();
     let any_recipient_fee = fee_map.iter().any(|(_, _, f)| *f > 0);
     let requires_payment = delivery_fee > 0 || any_recipient_fee;
+    // What makes this send this send (0.8.12): a delivery-fee payment is
+    // claimed for it.
+    let send = crate::handoff::send_digest(
+        sender_key,
+        &validated.message_box,
+        &validated.recipients,
+        &validated.body,
+    );
+    let mut claim = None;
 
     // -- 3. If payment required: resolve R2-backed BEEF (if applicable),
     //       then hand to `payments::process_payment` which calls BRC-100
@@ -741,10 +859,14 @@ async fn store_rows<S: SendStore>(
                         &fee_map,
                         delivery_fee,
                         sender_key,
+                        &send,
                     )
                     .await
                 {
-                    Ok(settled) => (settled.outputs, r2_key, Some(settled.handed)),
+                    Ok(settled) => {
+                        claim = settled.claim;
+                        (settled.outputs, r2_key, Some(settled.handed))
+                    }
                     Err((body, status)) => {
                         // A payment refused for its size (0.8.9) was refused
                         // before any of it was parsed or settled. When the
@@ -776,6 +898,24 @@ async fn store_rows<S: SendStore>(
     } else {
         (HashMap::<String, Value>::new(), None, None)
     };
+
+    // -- 4a. A send whose delivery fee was judged (0.8.12): every row and
+    //        the claim of the payment for this send in one batch, before the
+    //        send is served. The same send again is answered as the first
+    //        time; a payment claimed for another send stores nothing. --
+    if let (Some(claim), Some(handed)) = (&claim, &handed) {
+        return store_claimed(
+            &validated,
+            sender_key,
+            store,
+            after,
+            &ctx_map,
+            &per_recipient_outputs,
+            (handed, r2_key.as_deref()),
+            claim,
+        )
+        .await;
+    }
 
     // -- 4. Insert per-recipient rows into D1. Same column shape as the
     //       HTTP path — the parity contract. --
@@ -904,6 +1044,171 @@ async fn store_rows<S: SendStore>(
         .await;
 
     SendOutcome::Success { results }
+}
+
+/// The rows of a send whose delivery fee is claimed (0.8.12), stored with the
+/// claim and the fee it owes in one batch (`SendStore::insert_claimed`):
+/// every row, the claim and the fee, or nothing. The rows are the shape
+/// `store_rows` writes one at a time. The subject is announced only once the
+/// batch landed (`SendStore::after_stored`). No answer here carries a
+/// store's own words.
+#[allow(clippy::too_many_arguments)]
+async fn store_claimed<S: SendStore>(
+    validated: &ValidatedSendMessage,
+    sender_key: &str,
+    store: &S,
+    after: &mut AfterAnswer,
+    ctx_map: &[(String, String, i32, Option<i64>)],
+    per_recipient_outputs: &HashMap<String, Value>,
+    (handed, r2_key): (&HandedOff, Option<&str>),
+    claim: &crate::handoff::FeeClaim,
+) -> SendOutcome {
+    let results = || {
+        ctx_map
+            .iter()
+            .map(|(recipient, message_id, _, _)| RecipientResult {
+                recipient: recipient.clone(),
+                message_id: message_id.clone(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let duplicate = |message_id: &str| {
+        let (recipient, message_id, _, _) = ctx_map
+            .iter()
+            .find(|(_, id, _, _)| id == message_id)
+            .unwrap_or(&ctx_map[0]);
+        SendOutcome::DuplicateMessage {
+            recipient: recipient.clone(),
+            message_id: message_id.clone(),
+        }
+    };
+    // Answered by the hand-off before anything was handed to the wallet: the
+    // same send again (served the first time; its pushes were owed then),
+    // and a send one of whose message ids a stored row holds.
+    match handed.fee {
+        crate::handoff::Fee::SameSend => return SendOutcome::Success { results: results() },
+        crate::handoff::Fee::Duplicate => {
+            return duplicate(handed.held.as_deref().unwrap_or_default())
+        }
+        _ => {}
+    }
+    let handed_opt = Some(handed.clone());
+    let mut rows = Vec::with_capacity(ctx_map.len());
+    for (recipient, message_id, _fee, box_id_opt) in ctx_map {
+        let box_id = match box_id_opt {
+            Some(id) => *id,
+            None => match store
+                .get_or_create_message_box(recipient, &validated.message_box)
+                .await
+            {
+                Ok(id) => id,
+                Err(e) => {
+                    store.forget_unnamed(0, &handed_opt, r2_key, true).await;
+                    return not_stored(e, handed.fee);
+                }
+            },
+        };
+        let paid = per_recipient_outputs
+            .get(recipient.as_str())
+            .map(|outputs| (&handed.payment, outputs));
+        let beef_key = paid.and_then(|(payment, _)| payment.get("beefR2Key")?.as_str());
+        rows.push(ClaimedRow {
+            message_id: message_id.clone(),
+            box_id,
+            recipient: recipient.clone(),
+            body: crate::handoff::stored_body(&validated.body, paid),
+            beef_key: beef_key.map(str::to_string),
+        });
+    }
+    let landed = store
+        .insert_claimed(
+            sender_key,
+            &rows,
+            claim,
+            handed.owed.as_ref(),
+            handed.announce.as_ref(),
+        )
+        .await;
+    store.log(format!(
+        "TRACE_LAT send.insert_claimed rows={} landed={:?}",
+        rows.len(),
+        landed.as_ref().ok()
+    ));
+    match landed {
+        Ok(Claimed::Stored) => {
+            let ids: Vec<String> = rows.iter().map(|row| row.message_id.clone()).collect();
+            if let Some(payment) = &validated.payment {
+                store
+                    .after_stored(payment, r2_key, handed, &ids, sender_key)
+                    .await;
+            }
+            for row in &rows {
+                after.pushes.push(HubPush {
+                    recipient: row.recipient.clone(),
+                    message_box: validated.message_box.clone(),
+                    sender: sender_key.to_string(),
+                    message_id: row.message_id.clone(),
+                    body: validated.body.clone(),
+                });
+                if fcm::should_use_fcm_delivery(&validated.message_box) {
+                    after.fcm.push(FcmPush {
+                        recipient: row.recipient.clone(),
+                        message_id: row.message_id.clone(),
+                    });
+                }
+            }
+            let rows_naming = rows.iter().filter(|row| row.beef_key.is_some()).count();
+            store
+                .forget_unnamed(rows_naming, &handed_opt, r2_key, false)
+                .await;
+            SendOutcome::Success { results: results() }
+        }
+        // The same send, landed before: answered as it was then. Its pushes
+        // were owed then.
+        Ok(Claimed::Again) => {
+            store.forget_unnamed(0, &handed_opt, r2_key, true).await;
+            SendOutcome::Success { results: results() }
+        }
+        // The batch found the outpoint claimed for another send: the payment
+        // used. It is the stored send's own outpoint, so nothing is counted
+        // as taken.
+        Ok(Claimed::Used) => {
+            store.forget_unnamed(0, &handed_opt, r2_key, true).await;
+            let (body, status) = crate::handoff::payment_used(&claim.txid, claim.output_index);
+            SendOutcome::PaymentFailed { body, status }
+        }
+        // The duplicate's payment is no claimed outpoint (`land_claimed` reads
+        // the claim first): its fee, when the wallet took it, is counted.
+        Ok(Claimed::Duplicate) => {
+            store
+                .taken_for_refused(handed, claim, "the duplicate")
+                .await;
+            store.forget_unnamed(0, &handed_opt, r2_key, true).await;
+            duplicate(&ctx_map[0].1)
+        }
+        Err(e) => {
+            store.forget_unnamed(0, &handed_opt, r2_key, true).await;
+            not_stored(e, handed.fee)
+        }
+    }
+}
+
+/// The answer to a claimed send its store did not take (0.8.12): the
+/// store's own classification (`classify_store_error`: 503
+/// `ERR_D1_UNAVAILABLE`, or 500 `ERR_INTERNAL`), in the relay's words and
+/// not the store's. When the wallet took the fee in the request, the words
+/// say so and what to do: send the same request again.
+fn not_stored(e: worker::Error, fee: crate::handoff::Fee) -> SendOutcome {
+    let detail = if fee == crate::handoff::Fee::Internalized {
+        "the host's wallet took this payment and the send was not stored: send the same request again"
+    } else {
+        "the send was not stored"
+    }
+    .to_string();
+    match classify_store_error(e) {
+        SendOutcome::TransientError { .. } => SendOutcome::TransientError { detail },
+        _ => SendOutcome::InternalError { detail },
+    }
 }
 
 /// Translate a `SendOutcome` into the HTTP `(json, status)` pair the
@@ -1508,6 +1813,15 @@ mod decouple_r1_tests {
         refused: Option<(Value, u16)>,
         /// 0.8.9: a stored row: its message id, sender, recipient and box id.
         held: Option<HeldRow>,
+        /// What the store batch of a claimed send answers; `Some` makes the
+        /// door's verdict a payment claimed for the send.
+        claimed: Option<Claimed>,
+        /// The batch fails with this store error instead.
+        batch_fails: Option<String>,
+        /// What the hand-off made of the fee (the payment's door verdict).
+        handed_fee: Option<crate::handoff::Fee>,
+        /// The send's digest `settle` was handed.
+        settled_send: RefCell<Option<String>>,
     }
 
     impl StubStore {
@@ -1521,6 +1835,10 @@ mod decouple_r1_tests {
                 fee: 0,
                 refused: None,
                 held: None,
+                claimed: None,
+                batch_fails: None,
+                handed_fee: None,
+                settled_send: RefCell::new(None),
             }
         }
     }
@@ -1552,12 +1870,78 @@ mod decouple_r1_tests {
             _fee_map: &[(String, String, i32)],
             _delivery_fee: i32,
             _sender: &str,
+            send: &str,
         ) -> Result<payments::Settled, (Value, u16)> {
             self.log.borrow_mut().push("settle".into());
-            match &self.refused {
-                Some(refused) => Err(refused.clone()),
-                None => panic!("a send that owes no fee settles nothing"),
+            *self.settled_send.borrow_mut() = Some(send.to_string());
+            match (&self.refused, &self.claimed) {
+                (Some(refused), _) => Err(refused.clone()),
+                (None, Some(_)) => Ok(payments::Settled {
+                    outputs: HashMap::new(),
+                    handed: HandedOff {
+                        payment: Value::Null,
+                        fee: self.handed_fee.unwrap_or(crate::handoff::Fee::Internalized),
+                        kept: None,
+                        owed: None,
+                        held: (self.handed_fee == Some(crate::handoff::Fee::Duplicate))
+                            .then(|| "m2".to_string()),
+                        pending: None,
+                        announce: None,
+                    },
+                    claim: Some(crate::handoff::FeeClaim {
+                        txid: "ab".repeat(32),
+                        output_index: 0,
+                        send: send.to_string(),
+                    }),
+                }),
+                (None, None) => panic!("a send that owes no fee settles nothing"),
             }
+        }
+
+        async fn insert_claimed(
+            &self,
+            _sender: &str,
+            rows: &[crate::storage::ClaimedRow],
+            claim: &crate::handoff::FeeClaim,
+            _owed: Option<&crate::handoff::OwedFee>,
+            _announce: Option<&crate::handoff::OwedAnnounce>,
+        ) -> worker::Result<Claimed> {
+            let ids: Vec<&str> = rows.iter().map(|r| r.message_id.as_str()).collect();
+            self.log.borrow_mut().push(format!(
+                "claimed {} for {}:{} send={}",
+                ids.join(","),
+                claim.txid,
+                claim.output_index,
+                claim.send
+            ));
+            if let Some(e) = &self.batch_fails {
+                return Err(worker::Error::RustError(e.clone()));
+            }
+            Ok(self.claimed.clone().expect("a claimed send"))
+        }
+
+        async fn after_stored(
+            &self,
+            _payment: &Value,
+            _r2_key: Option<&str>,
+            _handed: &HandedOff,
+            ids: &[String],
+            _sender: &str,
+        ) {
+            self.log
+                .borrow_mut()
+                .push(format!("announced {}", ids.join(",")));
+        }
+
+        async fn taken_for_refused(
+            &self,
+            handed: &HandedOff,
+            _claim: &crate::handoff::FeeClaim,
+            refused: &str,
+        ) {
+            self.log
+                .borrow_mut()
+                .push(format!("taken {:?} {refused}", handed.fee));
         }
 
         async fn get_or_create_message_box(
@@ -1645,6 +2029,296 @@ mod decouple_r1_tests {
             message_box: message_box.into(),
             body: json!("hi"),
             payment: None,
+        }
+    }
+
+    /// A send to `rows` that pays the box's delivery fee.
+    fn paid(rows: &[(&str, &str)]) -> ValidatedSendMessage {
+        ValidatedSendMessage {
+            payment: Some(json!({ "tx": "00" })),
+            ..send("notifications", rows)
+        }
+    }
+
+    /// The digest of `paid(rows)` from sender `S`.
+    fn digest_of(rows: &[(&str, &str)]) -> String {
+        let v = paid(rows);
+        crate::handoff::send_digest("S", &v.message_box, &v.recipients, &v.body)
+    }
+
+    // One payment, one send: the door's verdict on a delivery fee is claimed
+    // for the send in the same store batch as every row of the send, and the
+    // write path hands the store that batch alone.
+    #[test]
+    fn a_paid_send_lands_its_rows_and_its_claim_in_one_batch() {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let mut store = StubStore::new(log.clone());
+        store.fee = 10;
+        store.claimed = Some(Claimed::Stored);
+        let rows = [("R1", "m1"), ("R2", "m2")];
+        let sent = block_on(store_send(paid(&rows), "S", &store));
+        assert!(
+            matches!(&sent.outcome, SendOutcome::Success { results } if results.len() == 2),
+            "{:?}",
+            sent.outcome
+        );
+        assert_eq!(ids(&sent.after), vec!["m1", "m2"]);
+        let digest = digest_of(&rows);
+        assert_eq!(
+            store.settled_send.borrow().as_deref(),
+            Some(digest.as_str())
+        );
+        let log = log.borrow();
+        let batches: Vec<&String> = log.iter().filter(|l| l.starts_with("claimed ")).collect();
+        assert_eq!(
+            batches,
+            vec![&format!(
+                "claimed m1,m2 for {}:0 send={digest}",
+                "ab".repeat(32)
+            )],
+            "{log:#?}"
+        );
+        assert!(!log.iter().any(|l| l.starts_with("insert ")), "{log:#?}");
+    }
+
+    // The outpoint is held by another send: refused by name, 409, with what to
+    // do; no row stored and no push owed.
+    #[test]
+    fn a_payment_claimed_for_another_send_is_refused_409_by_name() {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let mut store = StubStore::new(log.clone());
+        store.fee = 10;
+        store.claimed = Some(Claimed::Used);
+        let sent = block_on(store_send(paid(&[("R1", "m1")]), "S", &store));
+        assert!(sent.after.is_empty());
+        let (body, status) = outcome_to_http(sent.outcome);
+        assert_eq!(
+            (status, &body["code"]),
+            (409, &json!("ERR_PAYMENT_USED")),
+            "{body}"
+        );
+        assert_eq!(body["txid"], json!("ab".repeat(32)));
+        assert_eq!(body["outputIndex"], 0);
+        let description = body["description"].as_str().unwrap();
+        assert!(
+            description.contains("Pay again for a new send."),
+            "{description}"
+        );
+    }
+
+    // The same send again, its batch already landed: answered as the first
+    // time, every recipient's result, and no push owed a second time.
+    #[test]
+    fn the_same_send_again_is_answered_as_the_first_time() {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let mut store = StubStore::new(log.clone());
+        store.fee = 10;
+        store.claimed = Some(Claimed::Again);
+        let rows = [("R1", "m1"), ("R2", "m2")];
+        let sent = block_on(store_send(paid(&rows), "S", &store));
+        assert!(sent.after.is_empty(), "the first time owed the pushes");
+        let (body, status) = outcome_to_http(sent.outcome);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body["results"],
+            json!([
+                { "recipient": "R1", "messageId": "m1" },
+                { "recipient": "R2", "messageId": "m2" }
+            ])
+        );
+    }
+
+    // A claimed batch one of whose ids another send holds stores nothing and
+    // claims nothing: the duplicate, as before.
+    #[test]
+    fn a_claimed_batch_holding_a_duplicate_id_is_the_duplicate() {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let mut store = StubStore::new(log.clone());
+        store.fee = 10;
+        store.claimed = Some(Claimed::Duplicate);
+        let sent = block_on(store_send(paid(&[("R1", "m1")]), "S", &store));
+        assert!(sent.after.is_empty());
+        let (body, status) = outcome_to_http(sent.outcome);
+        assert_eq!(
+            (status, &body["code"]),
+            (400, &json!("ERR_DUPLICATE_MESSAGE"))
+        );
+    }
+
+    // The subject is announced once the batch landed, and on no refused
+    // arm (the payment used, the duplicate, the store failing) nor on the
+    // same send again.
+    #[test]
+    fn a_claimed_send_announces_only_after_its_batch_landed() {
+        for (claimed, fails, announced) in [
+            (Some(Claimed::Stored), None, true),
+            (Some(Claimed::Again), None, false),
+            (Some(Claimed::Used), None, false),
+            (Some(Claimed::Duplicate), None, false),
+            (
+                Some(Claimed::Stored),
+                Some("D1_ERROR: no such table: fee_claims"),
+                false,
+            ),
+        ] {
+            let log: Log = Rc::new(RefCell::new(Vec::new()));
+            let mut store = StubStore::new(log.clone());
+            store.fee = 10;
+            store.claimed = claimed.clone();
+            store.batch_fails = fails.map(str::to_string);
+            let _ = block_on(store_send(paid(&[("R1", "m1")]), "S", &store));
+            let log = log.borrow();
+            let at = |prefix: &str| log.iter().position(|l| l.starts_with(prefix));
+            assert_eq!(
+                at("announced").is_some(),
+                announced,
+                "{claimed:?} {fails:?}: {log:#?}"
+            );
+            if announced {
+                assert!(at("claimed") < at("announced"), "{log:#?}");
+            }
+        }
+    }
+
+    // The batch's own refusals: the duplicate's fee, taken by the wallet, is
+    // counted; the payment used's is not (its outpoint is the stored send's).
+    #[test]
+    fn the_batchs_refusals_count_only_a_fee_on_another_outpoint() {
+        for (claimed, counted) in [
+            (Claimed::Used, None),
+            (Claimed::Duplicate, Some("the duplicate")),
+        ] {
+            let log: Log = Rc::new(RefCell::new(Vec::new()));
+            let mut store = StubStore::new(log.clone());
+            store.fee = 10;
+            store.claimed = Some(claimed.clone());
+            let _ = block_on(store_send(paid(&[("R1", "m1")]), "S", &store));
+            let log = log.borrow();
+            let taken: Vec<&String> = log.iter().filter(|l| l.starts_with("taken ")).collect();
+            match counted {
+                Some(refused) => assert_eq!(
+                    taken,
+                    vec![&format!("taken Internalized {refused}")],
+                    "{claimed:?}: {log:#?}"
+                ),
+                None => assert!(taken.is_empty(), "{claimed:?}: {log:#?}"),
+            }
+        }
+    }
+
+    // The store fails after the wallet took the fee. The answer says what is
+    // sure and what to do: the payment is taken, the send is not stored, send
+    // the same request again. No store text in it.
+    #[test]
+    fn a_send_whose_store_failed_after_the_wallet_took_the_fee_says_to_send_it_again() {
+        for (fee, taken) in [
+            (crate::handoff::Fee::Internalized, true),
+            (crate::handoff::Fee::Deferred, false),
+        ] {
+            for fails in ["D1_ERROR: D1 is overloaded", "boom: SQLITE_CONSTRAINT"] {
+                let log: Log = Rc::new(RefCell::new(Vec::new()));
+                let mut store = StubStore::new(log.clone());
+                store.fee = 10;
+                store.claimed = Some(Claimed::Stored);
+                store.handed_fee = Some(fee);
+                store.batch_fails = Some(fails.to_string());
+                let sent = block_on(store_send(paid(&[("R1", "m1")]), "S", &store));
+                let (body, status) = outcome_to_http(sent.outcome);
+                assert!(status == 503 || status == 500, "{status} {body}");
+                let text = body["description"].as_str().unwrap();
+                for word in ["D1_ERROR", "SQLITE", "boom", "overloaded"] {
+                    assert!(!text.contains(word), "{word}: {text}");
+                }
+                assert!(text.contains("the send was not stored"), "{text}");
+                assert_eq!(
+                    text.contains("the host's wallet took this payment")
+                        && text.contains("send the same request again"),
+                    taken,
+                    "{fee:?} {fails}: {text}"
+                );
+            }
+        }
+    }
+
+    // The hand-off's own answers, before the wallet: the same send again is
+    // served as the first time without a batch; a held message id is the
+    // duplicate, named by that id.
+    #[test]
+    fn the_hand_offs_early_answers_store_nothing() {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let mut store = StubStore::new(log.clone());
+        store.fee = 10;
+        store.claimed = Some(Claimed::Stored);
+        store.handed_fee = Some(crate::handoff::Fee::SameSend);
+        let sent = block_on(store_send(paid(&[("R1", "m1"), ("R2", "m2")]), "S", &store));
+        assert!(matches!(&sent.outcome, SendOutcome::Success { results } if results.len() == 2));
+        assert!(sent.after.is_empty(), "the first time owed the pushes");
+        store.handed_fee = Some(crate::handoff::Fee::Duplicate);
+        let sent = block_on(store_send(paid(&[("R1", "m1"), ("R2", "m2")]), "S", &store));
+        assert!(
+            matches!(&sent.outcome, SendOutcome::DuplicateMessage { recipient, message_id } if recipient == "R2" && message_id == "m2"),
+            "{:?}",
+            sent.outcome
+        );
+        assert!(
+            !log.borrow().iter().any(|l| l.starts_with("claimed ")),
+            "no batch"
+        );
+    }
+
+    // A claimed send's store failing is answered in the relay's words, never
+    // the store's.
+    #[test]
+    fn a_claimed_send_the_store_did_not_take_carries_none_of_its_words() {
+        for fails in [
+            "D1_ERROR: no such table: fee_claims: SQLITE_ERROR",
+            "boom: SQLITE_CONSTRAINT",
+        ] {
+            let log: Log = Rc::new(RefCell::new(Vec::new()));
+            let mut store = StubStore::new(log.clone());
+            store.fee = 10;
+            store.claimed = Some(Claimed::Stored);
+            store.batch_fails = Some(fails.to_string());
+            let sent = block_on(store_send(paid(&[("R1", "m1")]), "S", &store));
+            let (body, status) = outcome_to_http(sent.outcome);
+            assert!(status == 503 || status == 500, "{status} {body}");
+            let text = body.to_string();
+            for word in ["fee_claims", "D1_ERROR", "SQLITE", "boom"] {
+                assert!(!text.contains(word), "{word}: {text}");
+            }
+            assert!(text.contains("the send was not stored"), "{text}");
+        }
+    }
+
+    // What makes a send this send: the authenticated sender, the box, each
+    // recipient with its message id in order, and the message's hash. Each
+    // changes the digest; the payment's own fields do not.
+    #[test]
+    fn the_send_digest_binds_the_sender_the_box_the_recipients_the_ids_and_the_body() {
+        let pairs = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+            rows.iter()
+                .map(|(r, m)| (r.to_string(), m.to_string()))
+                .collect()
+        };
+        let digest = |sender: &str, message_box: &str, rows: &[(&str, &str)], body: Value| {
+            crate::handoff::send_digest(sender, message_box, &pairs(rows), &body)
+        };
+        let one = digest("S", "inbox", &[("R1", "m1"), ("R2", "m2")], json!("hi"));
+        assert_eq!(one.len(), 64, "a SHA-256, as hex");
+        assert_eq!(
+            one,
+            digest("S", "inbox", &[("R1", "m1"), ("R2", "m2")], json!("hi"))
+        );
+        for other in [
+            digest("T", "inbox", &[("R1", "m1"), ("R2", "m2")], json!("hi")),
+            digest("S", "outbox", &[("R1", "m1"), ("R2", "m2")], json!("hi")),
+            digest("S", "inbox", &[("R1", "m1"), ("R3", "m2")], json!("hi")),
+            digest("S", "inbox", &[("R1", "m1"), ("R2", "m3")], json!("hi")),
+            digest("S", "inbox", &[("R1", "m1")], json!("hi")),
+            digest("S", "inbox", &[("R2", "m2"), ("R1", "m1")], json!("hi")),
+            digest("S", "inbox", &[("R1", "m1"), ("R2", "m2")], json!("hi!")),
+        ] {
+            assert_ne!(one, other);
         }
     }
 

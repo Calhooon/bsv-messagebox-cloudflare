@@ -366,8 +366,9 @@ pub fn scripted_elements() -> u64 {
 /// What one reading came to.
 enum Reading {
     /// The structure is valid and every unproven spend is one its script
-    /// allows; the cursor is the state at the stream's end.
-    Valid(Cursor),
+    /// allows; the cursor is the state at the stream's end, beside the
+    /// subject the library's verdict names (the Atomic prefix's), if any.
+    Valid(Cursor, Option<Hash32>),
     /// Invalid bytes, or a spend the interpreter refused.
     Refused(Verdict),
     /// The slice is spent; the cursor is the state between two elements, or,
@@ -478,8 +479,8 @@ async fn read(
                     return Ok(Reading::Paused(verifier.cursor()));
                 }
             }
-            Ok(Timed::Progress(Progress::Verdict(Verdict::Valid { .. }))) => {
-                return Ok(Reading::Valid(verifier.cursor()))
+            Ok(Timed::Progress(Progress::Verdict(Verdict::Valid { subject, .. }))) => {
+                return Ok(Reading::Valid(verifier.cursor(), subject))
             }
             Ok(Timed::Progress(Progress::Verdict(refused))) => {
                 return Ok(Reading::Refused(refused))
@@ -563,6 +564,11 @@ pub enum DoorError {
     Source(String),
     /// The door could not read back what it verified.
     Internal(String),
+    /// The door's own refusal (0.8.12): it judges the paying output of the
+    /// transaction written last, and the Atomic prefix names another. It
+    /// says nothing of the bytes: they may be valid, and the door asks for
+    /// them in this order: write the subject last. Both txids, display hex.
+    SubjectNotLast { subject: String, last: String },
 }
 
 /// A refusal of the reading in the middleware's words, bsv-middleware-rs
@@ -975,12 +981,61 @@ async fn roots_word(
     }
 }
 
+/// Where `paid_by` takes the subject an Atomic prefix names: the library's
+/// valid verdict, where the reading ended in hand (`Verdict::Valid`'s
+/// subject, `None` for a bundle with no prefix); or the bundle's own first
+/// bytes, where no reading ended in this request (the roots of a reading
+/// saved in an earlier one).
+#[derive(Debug, Clone, Copy)]
+enum SubjectFrom {
+    Verdict(Option<Hash32>),
+    Prefix,
+}
+
+/// The Atomic BEEF prefix (BRC-95): four bytes, then the subject's txid.
+const ATOMIC_PREFIX: [u8; 4] = [0x01, 0x01, 0x01, 0x01];
+
+/// The subject an Atomic prefix names, read from the bundle's own first
+/// bytes (BRC-95, a public wire format), when the bundle has one.
+async fn prefix_subject<'o>(
+    open: &impl AsyncFn(u64) -> Result<Box<dyn Chunks + 'o>, DoorError>,
+) -> Result<Option<Hash32>, DoorError> {
+    let lead = gather(open(0).await?.as_mut(), 36).await?;
+    Ok(match (lead.get(..4), lead.get(4..36)) {
+        (Some(magic), Some(txid)) if magic == ATOMIC_PREFIX => txid.try_into().ok(),
+        _ => None,
+    })
+}
+
+/// The proof the door hands on with its subject: the place of the BUMP that
+/// proves it, as the reading lists it, except for a transaction of exactly
+/// 64 bytes. The door does not take a subject of exactly 64 bytes as proven
+/// by a path: it hands no proof on with it, and judges it as an unproven one.
+fn proof_handed(tip: &Tip, raw: &[u8]) -> Option<u64> {
+    const AMBIGUOUS_MERKLE_LEAF_LEN: usize = 64;
+    tip.proof.filter(|_| raw.len() != AMBIGUOUS_MERKLE_LEAF_LEN)
+}
+
 /// The output word on the subject of a reading: the satoshis paid, or the
 /// word that refuses the payment. `open` opens the stream's bytes from an
 /// offset on: the subject is the last element, read from its leading byte to
 /// the end; a mined subject's BUMP is read again from the start (0.5.6, W19).
+///
+/// The door judges the transaction written last. A bundle whose Atomic prefix
+/// names another transaction (the subject `named` gives) is the door's own
+/// refusal (0.8.12, `DoorError::SubjectNotLast`): write the subject last.
+/// bsv-rs's `Beef::to_binary_atomic` and `@bsv/sdk`'s `Beef.toBinaryAtomic`
+/// write the subject last. No honest writer is turned away: bsv-rs 0.8.15's
+/// `Beef::to_binary_atomic` (`src/transaction/beef.rs:981`) puts the subject
+/// last (`src/transaction/beef.rs:1068-1073`), and `@bsv/sdk`'s
+/// `Beef.toBinaryAtomic` (bsv-blockchain/ts-stack 57c5f13,
+/// `packages/sdk/src/transaction/Beef.ts:1210`) writes the subject's closure
+/// in its sort, the subject last (`Beef.ts:385-388`, `:1390`). The refusal
+/// goes when the door finds the subject by its txid, as the readers of both
+/// libraries do.
 async fn paid_by<'o>(
     cursor: &Cursor,
+    named: SubjectFrom,
     terms: &Terms<'_>,
     open: impl AsyncFn(u64) -> Result<Box<dyn Chunks + 'o>, DoorError>,
 ) -> Result<Result<(Hash32, u64), PaymentVerdict>, DoorError> {
@@ -989,11 +1044,23 @@ async fn paid_by<'o>(
             UnverifiableReason::NoTransaction,
         )));
     };
+    let subject = match named {
+        SubjectFrom::Verdict(subject) => subject,
+        SubjectFrom::Prefix => prefix_subject(&open).await?,
+    };
+    if let Some(subject) = subject {
+        if subject != tip.txid {
+            return Err(DoorError::SubjectNotLast {
+                subject: display_hex(&subject),
+                last: display_hex(&tip.txid),
+            });
+        }
+    }
     let raw = subject_raw(
         gather(open(tip.at).await?.as_mut(), u64::MAX).await?,
         &tip.txid,
     )?;
-    let proof = match tip.proof {
+    let proof = match proof_handed(&tip, &raw) {
         Some(place) => Some(bump_bytes(&open, place).await?),
         None => None,
     };
@@ -1018,11 +1085,11 @@ async fn structure_and_output<'c>(
     carrier: &Carrier<'c>,
     terms: &Terms<'_>,
 ) -> Result<Result<(Hash32, u64), DoorVerdict>, DoorError> {
-    let cursor = match read(None, Pass::Structure, &mut carrier.chunks(0), None)
+    let (cursor, subject) = match read(None, Pass::Structure, &mut carrier.chunks(0), None)
         .await
         .map_err(DoorError::Source)?
     {
-        Reading::Valid(cursor) => cursor,
+        Reading::Valid(cursor, subject) => (cursor, subject),
         Reading::Refused(refused) => return Ok(Err(refusal_word(refused))),
         Reading::Paused(_) => {
             return Err(DoorError::Internal(
@@ -1032,6 +1099,7 @@ async fn structure_and_output<'c>(
     };
     Ok(paid_by(
         &cursor,
+        SubjectFrom::Verdict(subject),
         terms,
         async |at| -> Result<Box<dyn Chunks + 'c>, DoorError> {
             Ok(Box::new(carrier.chunks(at)) as Box<dyn Chunks + 'c>)
@@ -1050,7 +1118,7 @@ pub async fn structure_inline(carrier: &Carrier<'_>) -> Result<Option<DoorVerdic
         .await
         .map_err(DoorError::Source)?
     {
-        Reading::Valid(_) => Ok(None),
+        Reading::Valid(..) => Ok(None),
         Reading::Refused(refused) => Ok(Some(refusal_word(refused))),
         Reading::Paused(_) => Err(DoorError::Internal(
             "a reading with no slice paused".to_string(),
@@ -1083,7 +1151,7 @@ pub async fn verify_inline(
         .await
         .map_err(DoorError::Source)?
     {
-        Reading::Valid(cursor) => cursor,
+        Reading::Valid(cursor, _) => cursor,
         Reading::Refused(refused) => return Ok(refusal_word(refused)),
         Reading::Paused(_) => {
             return Err(DoorError::Internal(
@@ -1426,8 +1494,19 @@ async fn door_at_rest(
         store.clear(&state_key).await.map_err(source)?;
         Ok(AtRest::Done(verdict))
     };
+    // The door's own refusal ends the reading as a verdict does: its state
+    // goes, and the same bytes again are read afresh.
+    let asked = async |answer: Result<Result<(Hash32, u64), PaymentVerdict>, DoorError>| {
+        if let Err(DoorError::SubjectNotLast { .. }) = &answer {
+            store.clear(&state_key).await.map_err(source)?;
+        }
+        answer
+    };
     // The output word, when this request judged it.
     let mut known = None;
+    // The subject the library's verdict names, when a reading ended valid in
+    // this request.
+    let mut named = SubjectFrom::Prefix;
     while phase != Phase::Roots {
         let pass = match phase {
             Phase::Structure => Pass::Structure,
@@ -1441,25 +1520,27 @@ async fn door_at_rest(
         {
             Reading::Refused(refused) => return done(refusal_word(refused)).await,
             Reading::Paused(cursor) => return pause(phase, cursor, 0, 0).await,
-            Reading::Valid(cursor) if phase == Phase::Structure => {
+            Reading::Valid(cursor, verdict) if phase == Phase::Structure => {
                 // The output, before a script runs.
-                match paid_by(&cursor, terms, &subject).await? {
+                let named = SubjectFrom::Verdict(verdict);
+                match asked(paid_by(&cursor, named, terms, &subject).await).await? {
                     Ok(paid) => known = Some(paid),
                     Err(word) => return done(word.into()).await,
                 }
                 phase = Phase::Scripts;
             }
-            Reading::Valid(cursor) => {
+            Reading::Valid(cursor, verdict) => {
                 phase = Phase::Roots;
                 from = Some(cursor);
                 roots_asked = 0;
+                named = SubjectFrom::Verdict(verdict);
             }
         }
     }
     let cursor = from.ok_or_else(|| DoorError::Internal("the roots with no reading".into()))?;
     let (txid, satoshis) = match known {
         Some(paid) => paid,
-        None => match paid_by(&cursor, terms, &subject).await? {
+        None => match asked(paid_by(&cursor, named, terms, &subject).await).await? {
             Ok(paid) => paid,
             Err(word) => return done(word.into()).await,
         },
@@ -1714,7 +1795,7 @@ pub(crate) mod tests {
         let (bytes, _) = chain(5);
         let tx = json!(hex::encode(&bytes));
         let carrier = Carrier::of(&tx).unwrap();
-        let Reading::Valid(cursor) = read(None, Pass::Scripts, &mut carrier.chunks(0), None)
+        let Reading::Valid(cursor, _) = read(None, Pass::Scripts, &mut carrier.chunks(0), None)
             .await
             .unwrap()
         else {
@@ -2562,11 +2643,14 @@ pub(crate) mod tests {
             PaymentVerdict::Verified { satoshis: FEE }
         );
         assert_eq!(headers.asked()[3..], [850_002, 850_003]);
+        // 0.8.12: and the Atomic prefix's subject, from the bundle's first
+        // bytes, as no reading ended in this request to name it.
         assert_eq!(
             store.opened.borrow().len(),
-            4,
-            "the bytes are not read again, only the subject"
+            5,
+            "the bytes are not read again, only the prefix and the subject"
         );
+        assert_eq!(store.opened.borrow()[3], 0, "the prefix, from the start");
         assert_eq!(store.state(KEY), None);
 
         // A root the header does not carry is the word at once.
@@ -2691,5 +2775,811 @@ pub(crate) mod tests {
         }
         let named = door.named.expect("named");
         assert_eq!((named.offset, named.kind.as_str()), (7, "Finality"));
+    }
+
+    // ---- transactions of exactly 64 bytes at this door ----
+    //
+    // The door does not take a subject of exactly 64 bytes as proven by a
+    // path: it hands no proof on with it (`proof_handed`). The bundles below
+    // put a 64-byte transaction at each place a payment can hold one, and
+    // hold the door's verdict to the library's own `verify_stream` over the
+    // same bytes, at every point the door can pause and resume. The parent
+    // and the 64-byte child are the library's published witness's (bsv-rs
+    // 0.8.15 `tests/proof_sixty_four_byte_leaf_unproven_witness.rs`,
+    // `PARENT_TX` and `child_spending`); the rest are this suite's builders, with its own
+    // `raw_tx` above and the proven coinbase of `tests/fixtures/lone.bin`.
+    // The bytes are written in the order the entries were pushed (`written`).
+    mod sixty_four {
+        use super::*;
+        use bsv_rs::transaction::{
+            verify_stream, Beef, BeefTx, MerklePath, MerklePathLeaf, MockChainTracker, Transaction,
+        };
+        use std::fmt::Write as _;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        // ---- the builders ----
+
+        // A proven parent of 61 bytes with an anyone-can-spend (OP_TRUE) output.
+        const PARENT_TX: &str = concat!(
+            "01000000",
+            "01",
+            "2222222222222222222222222222222222222222222222222222222222222222",
+            "00000000",
+            "00",
+            "ffffffff",
+            "01",
+            "e803000000000000",
+            "01",
+            "51",
+            "00000000",
+        );
+
+        fn hex_bytes(hex: &str) -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect()
+        }
+
+        fn tx_from_hex(hex: &str) -> Transaction {
+            let bytes = hex_bytes(hex);
+            let tx = Transaction::from_binary(&bytes).expect("a valid transaction parses");
+            assert_eq!(
+                tx.to_binary().len(),
+                bytes.len(),
+                "re-serializes to its length"
+            );
+            tx
+        }
+
+        fn leaf_txid(offset: u64, hash: &str) -> MerklePathLeaf {
+            MerklePathLeaf::new_txid(offset, hash.to_string())
+        }
+        fn leaf_hash(offset: u64, hash: &str) -> MerklePathLeaf {
+            MerklePathLeaf::new(offset, hash.to_string())
+        }
+        fn path(bh: u32, levels: Vec<Vec<MerklePathLeaf>>) -> MerklePath {
+            MerklePath::new(bh, levels.clone())
+                .unwrap_or_else(|_| MerklePath::new_unchecked(bh, levels).unwrap())
+        }
+
+        // A short single-level path that treats `leaf` at offset 0 as a level-0 txid,
+        // siblinged by a hash `sib`. Returns the path and its root.
+        fn proof_of(leaf: &str, bh: u32) -> (MerklePath, String) {
+            let sib = "ab".repeat(32);
+            let p = path(bh, vec![vec![leaf_txid(0, leaf), leaf_hash(1, &sib)]]);
+            let root = p.compute_root(Some(leaf)).expect("root");
+            (p, root)
+        }
+
+        // Build F spending parent P's output 0 with an empty unlocking script; F
+        // serializes to exactly 64 bytes whatever P's txid is.
+        fn child_spending(parent: &Transaction) -> Transaction {
+            let mut wire = hex_bytes(&parent.id());
+            wire.reverse();
+            let prevout: String = wire.iter().map(|b| format!("{b:02x}")).collect();
+            let f_hex = format!(
+                "{}{}{}{}{}{}{}{}{}{}{}",
+                "01000000",
+                "01",
+                prevout,
+                "00000000",
+                "00",
+                "ffffffff",
+                "01",
+                "0000000000000000",
+                "04",
+                "51525354",
+                "00000000",
+            );
+            let mut f = tx_from_hex(&f_hex);
+            assert_eq!(f.to_binary().len(), 64, "the child is 64 bytes");
+            f.inputs[0].source_transaction = Some(Box::new(parent.clone()));
+            f
+        }
+
+        // A BEEF of a proven parent (bump 0) and its 64-byte child F, F naming
+        // `f_bump_index` into a bumps array [parent_proof, f_proof], where
+        // f_proof carries F. Returns (beef, tracker-over-both-roots, f_txid,
+        // parent_txid).
+        fn beef_parent_and_child(
+            f_bump_index: Option<usize>,
+        ) -> (Beef, MockChainTracker, String, String) {
+            let mut parent = tx_from_hex(PARENT_TX);
+            let (pp, proot) = proof_of(&parent.id(), 700_000);
+            parent.merkle_path = Some(pp.clone());
+            let f = child_spending(&parent);
+            let f_txid = f.id();
+            let parent_txid = parent.id();
+
+            let (fp, froot) = proof_of(&f_txid, 800_000);
+
+            let mut tracker = MockChainTracker::new(900_000);
+            tracker.add_root(700_000, proot);
+            tracker.add_root(800_000, froot);
+
+            let mut beef = Beef::new();
+            beef.bumps.push(pp);
+            beef.bumps.push(fp);
+            beef.txs.push(BeefTx::from_tx(parent, Some(0)));
+            beef.txs.push(BeefTx::from_tx(f, f_bump_index));
+            (beef, tracker, f_txid, parent_txid)
+        }
+
+        // As above, F naming its proof, at a chosen height.
+        fn beef_sixty_four_named_root_at(
+            f_height: u32,
+        ) -> (Beef, String, (u32, String), (u32, String)) {
+            let mut parent = tx_from_hex(PARENT_TX);
+            let (pp, proot) = proof_of(&parent.id(), 700_000);
+            parent.merkle_path = Some(pp.clone());
+            let f = child_spending(&parent);
+            let f_txid = f.id();
+            let (fp, froot) = proof_of(&f.id(), f_height);
+            let mut beef = Beef::new();
+            beef.bumps.push(pp);
+            beef.bumps.push(fp);
+            beef.txs.push(BeefTx::from_tx(parent, Some(0)));
+            beef.txs.push(BeefTx::from_tx(f, Some(1)));
+            (beef, f_txid, (700_000, proot), (f_height, froot))
+        }
+
+        /// The library's own reading of a bundle, paused after each element,
+        /// its cursor saved and read back and resumed: every point answers
+        /// the whole reading's verdict.
+        fn paused_resume_equals_whole(bytes: Vec<u8>, tracker: &MockChainTracker, label: &str) {
+            let whole = verify_stream(&bytes[..], tracker, None).expect("a slice reads");
+            let mut n = 0usize;
+            let mut reader = StreamVerifier::new(&bytes[..], tracker, None);
+            while let Progress::Stepped = reader.step().expect("steps") {
+                n += 1;
+            }
+            for k in 0..=n {
+                let mut reader = StreamVerifier::new(&bytes[..], tracker, None);
+                let mut early: Option<Verdict> = None;
+                for _ in 0..k {
+                    if let Progress::Verdict(v) = reader.step().expect("steps") {
+                        early = Some(v);
+                        break;
+                    }
+                }
+                if let Some(v) = early {
+                    assert_eq!(v, whole, "{label}: the frame ended before k={k}");
+                    continue;
+                }
+                let cursor = reader.cursor();
+                let stored = cursor.to_binary();
+                let restored = Cursor::from_binary(&stored).expect("the cursor reads back");
+                assert_eq!(restored, cursor, "{label}: cursor round trip at k={k}");
+                assert_eq!(
+                    restored.to_binary(),
+                    stored,
+                    "{label}: byte round trip at k={k}"
+                );
+                let rest = &bytes[restored.offset() as usize..];
+                let resumed = StreamVerifier::resume(restored, rest, tracker)
+                    .run()
+                    .expect("resume");
+                assert_eq!(resumed, whole, "{label}: resumed verdict at k={k}");
+            }
+        }
+
+        /// A 64-byte entry as an ancestor: the parent (proven) is spent by F
+        /// (64 bytes, naming its own proof), which is spent by a 64-byte child.
+        fn beef_sixty_four_ancestor() -> (Beef, MockChainTracker) {
+            let mut parent = tx_from_hex(PARENT_TX);
+            let (pp, proot) = proof_of(&parent.id(), 700_000);
+            parent.merkle_path = Some(pp.clone());
+            let f = child_spending(&parent);
+            let (fp, froot) = proof_of(&f.id(), 800_000);
+            let child = child_spending(&f);
+            let mut tracker = MockChainTracker::new(900_000);
+            tracker.add_root(700_000, proot);
+            tracker.add_root(800_000, froot);
+            let mut beef = Beef::new();
+            beef.bumps.push(pp);
+            beef.bumps.push(fp);
+            beef.txs.push(BeefTx::from_tx(parent, Some(0)));
+            beef.txs.push(BeefTx::from_tx(f, Some(1)));
+            beef.txs.push(BeefTx::from_tx(child, None));
+            (beef, tracker)
+        }
+
+        // ---- the shapes ----
+
+        /// This suite's proven coinbase (`tests/lone_mined_subject.rs`): a
+        /// BEEF V1 of one BUMP and one transaction; the transaction is the
+        /// 60 bytes after the BUMP and the transaction count, before its
+        /// BUMP flag and index.
+        const LONE: &[u8] = include_bytes!("../tests/fixtures/lone.bin");
+        fn lone_coinbase() -> Transaction {
+            let cb = Transaction::from_binary(&LONE[47..LONE.len() - 2]).expect("a coinbase");
+            assert_eq!(cb.to_binary().len(), 60);
+            cb
+        }
+
+        /// The one output the 64-byte child carries: four bytes
+        /// of script at no satoshis.
+        const SIXTY_FOUR_SCRIPT: &[u8] = &[0x51, 0x52, 0x53, 0x54];
+
+        fn wire(display: &str) -> Hash32 {
+            let mut v = hex_bytes(display);
+            v.reverse();
+            v.try_into().expect("32 bytes")
+        }
+
+        struct Shape {
+            name: &'static str,
+            beef: Beef,
+            /// The header answers, (height, root as the library's tracker
+            /// takes it); the door's header service gives the same.
+            answers: Vec<(u32, String)>,
+            /// (label, script, satoshis, the subject's output can meet them)
+            terms: Vec<(&'static str, &'static [u8], u64, bool)>,
+            /// The tip's proof the door must hand on (c).
+            expect_proof: Option<u64>,
+        }
+
+        const DOOR: (&str, &[u8], u64, bool) = ("door", PAID, FEE, true);
+        const DOOR_UNMET: (&str, &[u8], u64, bool) = ("door", PAID, FEE, false);
+        const EMPTY: &[u8] = &[];
+        const OWN: (&str, &[u8], u64, bool) = ("own-output", SIXTY_FOUR_SCRIPT, 0, true);
+
+        fn parent_root() -> (String, String) {
+            let parent = tx_from_hex(PARENT_TX);
+            let root = proof_of(&parent.id(), 700_000).1;
+            (parent.id(), root)
+        }
+
+        /// The proven parent; a 64-byte entry spending it (this
+        /// suite's `raw_tx`, with a four-byte output script a spend leaves
+        /// clean: the 64-byte child's own output leaves four items
+        /// on the stack, which the library's clean-stack rule refuses), named
+        /// and carried by its own proof (`proof_of`); and a
+        /// subject spending it that pays the door's terms (`raw_tx`).
+        fn sixty_four_ancestor_under_a_payer(f_root_carried: bool) -> (Beef, Vec<(u32, String)>) {
+            let mut parent = tx_from_hex(PARENT_TX);
+            let (pp, p_root) = proof_of(&parent.id(), 700_000);
+            parent.merkle_path = Some(pp.clone());
+            let f_raw = raw_tx(&wire(&parent.id()), 1_000, &[0x51, 0x61, 0x61, 0x61]);
+            assert_eq!(f_raw.len(), 64, "the entry is 64 bytes");
+            let f = Transaction::from_binary(&f_raw).unwrap();
+            let (fp, f_root) = proof_of(&f.id(), 800_000);
+            let child = raw_tx(&txid(&f_raw), FEE, PAID);
+            let mut beef = Beef::new();
+            beef.bumps.push(pp);
+            beef.bumps.push(fp);
+            beef.txs.push(BeefTx::from_tx(parent, Some(0)));
+            beef.txs.push(BeefTx::from_tx(f, Some(1)));
+            beef.txs.push(BeefTx::from_tx(
+                Transaction::from_binary(&child).unwrap(),
+                None,
+            ));
+            let f_answer = if f_root_carried {
+                f_root
+            } else {
+                "ee".repeat(32)
+            };
+            (beef, vec![(700_000, p_root), (800_000, f_answer)])
+        }
+
+        /// The parent and the 64-byte child, the child's proof replaced
+        /// by one level-0 pair shared with `other`, which is pushed last and
+        /// named to the same proof. `other_first` puts it at offset 0.
+        fn shared_proof(other: Transaction, other_first: bool) -> (Beef, Vec<(u32, String)>) {
+            let (mut beef, _t, f, _p) = beef_parent_and_child(Some(1));
+            let o = other.id();
+            let leaves = if other_first {
+                vec![leaf_txid(0, &o), leaf_txid(1, &f)]
+            } else {
+                vec![leaf_txid(0, &f), leaf_txid(1, &o)]
+            };
+            let shared = path(800_000, vec![leaves]);
+            let root = shared.compute_root(Some(&o)).expect("root");
+            assert_eq!(shared.compute_root(Some(&f)).expect("root"), root);
+            beef.bumps[1] = shared;
+            beef.txs.push(BeefTx::from_tx(other, Some(1)));
+            (beef, vec![(700_000, parent_root().1), (800_000, root)])
+        }
+
+        fn shapes() -> Vec<Shape> {
+            let mut out = Vec::new();
+            // (1) an entry of 64 bytes as SUBJECT, named and carried.
+            let (beef, _t, f, _p) = beef_parent_and_child(Some(1));
+            out.push(Shape {
+                name: "1 subject-64 named+carried",
+                beef,
+                answers: vec![
+                    (700_000, parent_root().1),
+                    (800_000, proof_of(&f, 800_000).1),
+                ],
+                terms: vec![DOOR_UNMET, OWN],
+                expect_proof: None,
+            });
+            // (2) an entry of 64 bytes as an ANCESTOR under a subject that
+            // pays the door's terms.
+            let (beef, answers) = sixty_four_ancestor_under_a_payer(true);
+            out.push(Shape {
+                name: "2 ancestor-64 under a payer",
+                beef,
+                answers,
+                terms: vec![DOOR],
+                expect_proof: None,
+            });
+            // (2w) a 64-byte ancestor under a subject that is itself 64 bytes.
+            let (beef, _t) = beef_sixty_four_ancestor();
+            let parent = tx_from_hex(PARENT_TX);
+            let f = child_spending(&parent);
+            out.push(Shape {
+                name: "2w ancestor-64 under a subject-64",
+                beef,
+                answers: vec![
+                    (700_000, parent_root().1),
+                    (800_000, proof_of(&f.id(), 800_000).1),
+                ],
+                terms: vec![DOOR_UNMET, OWN],
+                expect_proof: None,
+            });
+            // (3) one proof shared by an entry of 64 bytes and a proven
+            // subject paying the door's terms.
+            let x = Transaction::from_binary(&raw_tx(&[0x33; 32], FEE, PAID)).unwrap();
+            let (beef, answers) = shared_proof(x, false);
+            out.push(Shape {
+                name: "3 shared proof, proven payer",
+                beef,
+                answers,
+                terms: vec![DOOR],
+                expect_proof: Some(1),
+            });
+            // (3c) the same with a mined coinbase as the subject (offset 0).
+            let (beef, answers) = shared_proof(lone_coinbase(), true);
+            out.push(Shape {
+                name: "3c shared proof, mined coinbase",
+                beef,
+                answers,
+                terms: vec![("lone", EMPTY, 1, true)],
+                expect_proof: Some(1),
+            });
+            // (4) an entry of 64 bytes a proof carries that names no index.
+            let (beef, _t, f, _p) = beef_parent_and_child(None);
+            out.push(Shape {
+                name: "4 subject-64 carried, no index",
+                beef,
+                answers: vec![
+                    (700_000, parent_root().1),
+                    (800_000, proof_of(&f, 800_000).1),
+                ],
+                terms: vec![DOOR_UNMET, OWN],
+                expect_proof: None,
+            });
+            // (6) a proof only the 64-byte entry names, whose root the header
+            // does not carry (it answers another), under a payer.
+            let (beef, answers) = sixty_four_ancestor_under_a_payer(false);
+            out.push(Shape {
+                name: "6 its root not carried, payer",
+                beef,
+                answers,
+                terms: vec![DOOR],
+                expect_proof: None,
+            });
+            // (6w) the parent and the 64-byte child: the header has no answer
+            // at the child's height.
+            let (beef, _f, (ph, pr), _) = beef_sixty_four_named_root_at(800_000);
+            out.push(Shape {
+                name: "6w its root unanswered",
+                beef,
+                answers: vec![(ph, pr)],
+                terms: vec![DOOR_UNMET, OWN],
+                expect_proof: None,
+            });
+            out
+        }
+
+        /// The bundle's bytes in the order its entries were pushed (the
+        /// library's `to_writer`; `to_binary` would sort them first).
+        fn written(beef: &Beef) -> Vec<u8> {
+            let mut w = bsv_rs::primitives::Writer::new();
+            beef.to_writer(&mut w);
+            w.into_bytes()
+        }
+
+        fn tracker_of(answers: &[(u32, String)]) -> MockChainTracker {
+            let mut t = MockChainTracker::new(900_000);
+            for (height, root) in answers {
+                t.add_root(*height, root.clone());
+            }
+            t
+        }
+
+        fn headers_of(answers: &[(u32, String)]) -> Roots {
+            Roots::of(
+                &answers
+                    .iter()
+                    .map(|(h, r)| (*h, wire(r)))
+                    .collect::<Vec<_>>(),
+            )
+        }
+
+        fn short(s: String) -> String {
+            s.chars().take(110).collect()
+        }
+
+        fn said(v: &DoorVerdict) -> String {
+            short(format!("{:?}", v.word))
+        }
+
+        async fn door_pass(
+            store: &MemStore,
+            headers: &Roots,
+            terms: &Terms<'_>,
+            millis: u64,
+            inputs: u64,
+            lookups: usize,
+        ) -> Result<AtRest, String> {
+            let clock = || 0u64;
+            verify_at_rest(
+                store,
+                KEY,
+                terms,
+                Some(headers),
+                &Slices {
+                    time: Slice {
+                        clock: &clock,
+                        millis,
+                    },
+                    lookups,
+                    inputs,
+                    weight: u64::MAX,
+                    work_units: work_units_per_input(),
+                },
+            )
+            .await
+            .map_err(|e| format!("{e:?}"))
+        }
+
+        async fn done(answer: Result<AtRest, String>) -> Result<DoorVerdict, String> {
+            match answer? {
+                AtRest::Done(v) => Ok(v),
+                other => Err(format!("no verdict: {other:?}")),
+            }
+        }
+
+        /// The door's own pauses to its verdict: every state it saved, with
+        /// the pending answer that named it.
+        async fn walk(
+            bytes: &[u8],
+            headers: &Roots,
+            terms: &Terms<'_>,
+            millis: u64,
+            inputs: u64,
+        ) -> Result<(DoorVerdict, Vec<(Pending, Vec<u8>)>), String> {
+            let store = MemStore::with(KEY, bytes);
+            store.chunk.set(40);
+            let mut states = Vec::new();
+            loop {
+                match door_pass(&store, headers, terms, millis, inputs, 1).await? {
+                    AtRest::Pending(p) => {
+                        let state = store.state(KEY).ok_or("a pause saved no state")?;
+                        states.push((p, state));
+                    }
+                    AtRest::Done(v) => return Ok((v, states)),
+                    AtRest::NotFound => return Err("not found".into()),
+                }
+                if states.len() > 10_000 {
+                    return Err("the passes did not end".into());
+                }
+            }
+        }
+
+        /// One state read back through `Rest` and resumed to its end in one
+        /// pass with all the time and lookups.
+        async fn resumed(
+            bytes: &[u8],
+            headers: &Roots,
+            terms: &Terms<'_>,
+            state: &[u8],
+        ) -> Result<DoorVerdict, String> {
+            let rest = Rest::from_binary(state).ok_or("the state does not read back")?;
+            if rest.to_binary() != state {
+                return Err("the state's round trip differs".into());
+            }
+            let store = MemStore::with(KEY, bytes);
+            store.chunk.set(40);
+            store
+                .states
+                .borrow_mut()
+                .insert(state_key(KEY), state.to_vec());
+            done(door_pass(&store, headers, terms, u64::MAX, u64::MAX, usize::MAX).await).await
+        }
+
+        /// The door's steps short of the output's word: the structure, the
+        /// scripts, the roots.
+        async fn before_the_output(bytes: &[u8], headers: &Roots) -> Result<String, String> {
+            let value = json!(bytes);
+            let carrier = Carrier::of(&value).ok_or("no carrier")?;
+            match read(None, Pass::Structure, &mut carrier.chunks(0), None).await? {
+                Reading::Valid(..) => {}
+                Reading::Refused(v) => {
+                    return Ok(format!("REFUSED structure {}", short(format!("{v:?}"))))
+                }
+                Reading::Paused(_) => return Err("paused".into()),
+            }
+            let cursor = match read(None, Pass::Scripts, &mut carrier.chunks(0), None).await? {
+                Reading::Valid(c, _) => c,
+                Reading::Refused(v) => {
+                    return Ok(format!("REFUSED scripts {}", short(format!("{v:?}"))))
+                }
+                Reading::Paused(_) => return Err("paused".into()),
+            };
+            match roots_word(&roots_of(&cursor), 0, None, headers, 0).await {
+                Rooted::Word {
+                    word: PaymentVerdict::Verified { .. },
+                    ..
+                } => Ok("ACCEPTED".into()),
+                Rooted::Word { word, .. } => {
+                    Ok(format!("REFUSED roots {}", short(format!("{word:?}"))))
+                }
+                Rooted::Paused(_) => Err("paused".into()),
+            }
+        }
+
+        /// The tip at the end of a reading of `pass`: the proof the cursor
+        /// lists, the subject's length, and the proof `paid_by` hands on (its
+        /// line: none for a subject of 64 bytes).
+        async fn tip_seen(
+            bytes: &[u8],
+            pass: Pass,
+        ) -> Result<Option<(Option<u64>, usize, Option<u64>)>, String> {
+            let value = json!(bytes);
+            let carrier = Carrier::of(&value).ok_or("no carrier")?;
+            match read(None, pass, &mut carrier.chunks(0), None).await? {
+                Reading::Valid(cursor, _) => {
+                    let tip = tip_of(&cursor)
+                        .map_err(|e| format!("{e:?}"))?
+                        .ok_or("no tip")?;
+                    let raw = subject_raw(bytes[tip.at as usize..].to_vec(), &tip.txid)
+                        .map_err(|e| format!("{e:?}"))?;
+                    // The proof `paid_by` hands on, by its own line.
+                    let handed = proof_handed(&tip, &raw);
+                    Ok(Some((tip.proof, raw.len(), handed)))
+                }
+                _ => Ok(None),
+            }
+        }
+
+        #[tokio::test]
+        async fn every_sixty_four_byte_shape_at_every_pause_point_is_the_librarys_verdict() {
+            let mut table = String::new();
+            let mut faults: Vec<String> = Vec::new();
+            for shape in shapes() {
+                let bytes = written(&shape.beef);
+                let tracker = tracker_of(&shape.answers);
+                let library = verify_stream(&bytes[..], &tracker, None);
+                let lib_valid = matches!(library, Ok(Verdict::Valid { .. }));
+                let lib_said = match &library {
+                    Ok(Verdict::Valid { .. }) => "Valid".to_string(),
+                    other => short(format!("{other:?}")),
+                };
+                let lib_bytes = bytes.clone();
+                let lib_pauses = match catch_unwind(AssertUnwindSafe(|| {
+                    paused_resume_equals_whole(lib_bytes, &tracker, shape.name)
+                })) {
+                    Ok(()) => "ok".to_string(),
+                    Err(e) => {
+                        let msg = e
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                            .unwrap_or_default();
+                        faults.push(format!(
+                            "{}: the library's own paused != whole: {msg}",
+                            shape.name
+                        ));
+                        short(format!("PANIC {msg}"))
+                    }
+                };
+                // (c) the tip, at the end of each pass.
+                let tip_s = tip_seen(&bytes, Pass::Structure).await;
+                let tip_c = tip_seen(&bytes, Pass::Scripts).await;
+                if matches!((&tip_s, &tip_c), (Ok(Some(_)), Ok(Some(_)))) && tip_s != tip_c {
+                    faults.push(format!(
+                        "{}: the tip differs between the passes: {tip_s:?} / {tip_c:?}",
+                        shape.name
+                    ));
+                }
+                let tip_said = match &tip_s {
+                    Ok(Some((listed, len, handed))) => {
+                        if *handed != shape.expect_proof {
+                            faults.push(format!(
+                                "{}: tip handed {handed:?}, expected {:?}",
+                                shape.name, shape.expect_proof
+                            ));
+                        }
+                        format!("listed {listed:?}, len {len}, handed {handed:?}")
+                    }
+                    Ok(None) => "no tip (refused)".to_string(),
+                    Err(e) => {
+                        faults.push(format!("{}: tip error {e}", shape.name));
+                        format!("ERR {e}")
+                    }
+                };
+                let headers = headers_of(&shape.answers);
+                let pre = before_the_output(&bytes, &headers).await;
+                for (label, script, satoshis, meets) in &shape.terms {
+                    let terms = Terms {
+                        output_index: 0,
+                        expected_script: script,
+                        required_satoshis: *satoshis,
+                    };
+                    let value = json!(bytes);
+                    let inline =
+                        verify_inline(&Carrier::of(&value).unwrap(), &terms, Some(&headers))
+                            .await
+                            .map_err(|e| format!("{e:?}"));
+                    let store = MemStore::with(KEY, &bytes);
+                    store.chunk.set(40);
+                    let one = done(
+                        door_pass(&store, &headers, &terms, u64::MAX, u64::MAX, usize::MAX).await,
+                    )
+                    .await;
+                    let one_said = match &one {
+                        Ok(v) => said(v),
+                        Err(e) => format!("ERR {e}"),
+                    };
+                    // (a) inline == one pass at rest.
+                    if inline != one {
+                        faults.push(format!(
+                            "{} [{label}]: inline {inline:?} != at rest {one:?}",
+                            shape.name
+                        ));
+                    }
+                    // (a) every pause point: a slice of no time (a pause at
+                    // every element of the structure and the scripts, and one
+                    // lookup a pass at the roots), and one input a pass
+                    // (pauses between a transaction's inputs).
+                    let mut walked = [[0usize; 4]; 2]; // per walk: structure, scripts, roots, inside a transaction
+                    let mut resumed_bad = 0usize;
+                    for (w, (millis, inputs)) in
+                        [(0u64, u64::MAX), (u64::MAX, 1u64)].into_iter().enumerate()
+                    {
+                        match walk(&bytes, &headers, &terms, millis, inputs).await {
+                            Ok((walked_to, states)) => {
+                                if Ok(&walked_to) != one.as_ref() {
+                                    faults.push(format!("{} [{label}]: the walk's verdict {} != one pass {one_said}", shape.name, said(&walked_to)));
+                                }
+                                for (pending, state) in &states {
+                                    match pending.phase {
+                                        Phase::Structure => walked[w][0] += 1,
+                                        Phase::Scripts => walked[w][1] += 1,
+                                        Phase::Roots => walked[w][2] += 1,
+                                    }
+                                    if pending.input.is_some() {
+                                        walked[w][3] += 1;
+                                    }
+                                    let again = resumed(&bytes, &headers, &terms, state).await;
+                                    if again != one {
+                                        resumed_bad += 1;
+                                        faults.push(format!(
+                                            "{} [{label}]: RESUMED at {:?} el {} input {:?} said {again:?}, one pass {one_said}",
+                                            shape.name, pending.phase, pending.elements, pending.input
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                faults.push(format!("{} [{label}]: walk error {e}", shape.name))
+                            }
+                        }
+                    }
+                    // (b) the door's verdict held to the library's.
+                    let door_ok =
+                        matches!(&one, Ok(v) if matches!(v.word, PaymentVerdict::Verified { .. }));
+                    let (compared, equal) = if *meets {
+                        ("verdict", door_ok == lib_valid)
+                    } else {
+                        let pre_ok = matches!(&pre, Ok(s) if s == "ACCEPTED");
+                        ("before the output", pre_ok == lib_valid)
+                    };
+                    if !equal {
+                        faults.push(format!("{} [{label}]: DIFFERS ({compared}): library {lib_said}, door {one_said}, before the output {pre:?}", shape.name));
+                    }
+                    let _ = writeln!(
+                        table,
+                        "{} | terms {label}{} | library {lib_said} | door {one_said} | before-output {} | {} ({compared}) | tip {tip_said} | pauses walked (no-time slice) structure {} scripts {} roots {}; (one-input slice) structure {} scripts {} roots {} inside-tx {} | resumed!=one {resumed_bad} | inline==one {} | library paused==whole {lib_pauses}",
+                        shape.name,
+                        if *meets { "" } else { " (unmet by a subject of 64 bytes)" },
+                        match &pre { Ok(s) => s.clone(), Err(e) => format!("ERR {e}") },
+                        if equal { "EQUAL" } else { "DIFFERS" },
+                        walked[0][0], walked[0][1], walked[0][2], walked[1][0], walked[1][1], walked[1][2], walked[1][3] + walked[0][3],
+                        inline == one,
+                    );
+                }
+            }
+            println!("{table}");
+            assert!(faults.is_empty(), "{}", faults.join("\n"));
+        }
+
+        /// The parent and the 64-byte child, the child naming a proof that
+        /// does not carry it: its proof is replaced by one over another
+        /// leaf (`proof_of`), whose root the header answers.
+        fn sixty_four_naming_a_proof_not_carrying_it() -> (Beef, Vec<(u32, String)>) {
+            let (mut beef, _t, _f, _p) = beef_parent_and_child(Some(1));
+            let (other, root) = proof_of(&"cd".repeat(32), 800_000);
+            beef.bumps[1] = other;
+            (beef, vec![(700_000, parent_root().1), (800_000, root)])
+        }
+
+        /// A bundle in which an entry of exactly 64 bytes names a proof that
+        /// does not carry it. The door's verdict for such a bundle is the
+        /// library's own (`verify_stream` over the same bytes and header
+        /// answers, in its words, `refusal_word`): inline, at rest in one
+        /// pass, and resumed from every state the door saves, under a slice
+        /// of no time and under a slice of one input, at the door's terms
+        /// and at terms the entry's own output meets. No reading of it ends
+        /// valid, so the door hands no proof on with it.
+        #[tokio::test]
+        async fn a_64_byte_entry_naming_a_proof_that_does_not_carry_it_is_the_librarys_verdict_at_every_pause_point(
+        ) {
+            const NAME: &str = "a 64-byte entry naming a proof that does not carry it";
+            let (beef, answers) = sixty_four_naming_a_proof_not_carrying_it();
+            let bytes = written(&beef);
+            let tracker = tracker_of(&answers);
+            let headers = headers_of(&answers);
+            let library = verify_stream(&bytes[..], &tracker, None).expect("a slice reads");
+            assert!(
+                !matches!(library, Verdict::Valid { .. }),
+                "{NAME}: the library's verdict is a refusal: {library:?}"
+            );
+            paused_resume_equals_whole(bytes.clone(), &tracker, NAME);
+            let expected = refusal_word(library.clone());
+            assert_eq!(tip_seen(&bytes, Pass::Structure).await, Ok(None));
+            assert_eq!(tip_seen(&bytes, Pass::Scripts).await, Ok(None));
+            let mut points = Vec::new();
+            for (label, script, satoshis, _) in [DOOR, OWN] {
+                let terms = Terms {
+                    output_index: 0,
+                    expected_script: script,
+                    required_satoshis: satoshis,
+                };
+                let value = json!(bytes);
+                let inline = verify_inline(&Carrier::of(&value).unwrap(), &terms, Some(&headers))
+                    .await
+                    .expect("inline reads");
+                let store = MemStore::with(KEY, &bytes);
+                store.chunk.set(40);
+                let one =
+                    done(door_pass(&store, &headers, &terms, u64::MAX, u64::MAX, usize::MAX).await)
+                        .await
+                        .expect("one pass");
+                assert_eq!(one, expected, "{NAME} [{label}]: one pass is the library's");
+                assert_eq!(inline, one, "{NAME} [{label}]: inline is one pass");
+                for (millis, inputs) in [(0u64, u64::MAX), (u64::MAX, 1u64)] {
+                    let (walked_to, states) = walk(&bytes, &headers, &terms, millis, inputs)
+                        .await
+                        .expect("the walk ends");
+                    assert_eq!(walked_to, one, "{NAME} [{label}]: the walk's verdict");
+                    for (pending, state) in &states {
+                        let again = resumed(&bytes, &headers, &terms, state)
+                            .await
+                            .expect("the state resumes");
+                        assert_eq!(
+                            again, one,
+                            "{NAME} [{label}]: resumed at {:?} el {} input {:?}",
+                            pending.phase, pending.elements, pending.input
+                        );
+                        points.push(format!(
+                            "{label} slice({millis},{inputs}) {:?} el {} input {:?}",
+                            pending.phase, pending.elements, pending.input
+                        ));
+                    }
+                }
+            }
+            println!(
+                "{NAME}: library {library:?}; door {:?}; {} pause points resumed to it: {points:?}",
+                expected.word,
+                points.len()
+            );
+            assert!(!points.is_empty(), "{NAME}: the door paused at least once");
+        }
     }
 }

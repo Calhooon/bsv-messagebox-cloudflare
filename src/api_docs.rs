@@ -757,7 +757,7 @@ fn send_message_responses() -> Value {
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SendMessageResponse" } } }
         },
         "400": {
-            "description": "Validation error (missing fields, invalid recipient key, messageId count mismatch, duplicate message, missing payment).",
+            "description": "Validation error (missing fields, invalid recipient key, messageId count mismatch, duplicate message, missing payment); a payment the wallet does not accept (ERR_INSUFFICIENT_PAYMENT); or the door's own ask, ERR_SUBJECT_NOT_LAST (`subject`, `last`): this door judges the transaction written last: write the subject last. No honest writer is turned away: bsv-rs 0.8.15's `Beef::to_binary_atomic` (`src/transaction/beef.rs:981`) puts the subject last (`:1068-1073`), and `@bsv/sdk`'s `Beef.toBinaryAtomic` (bsv-blockchain/ts-stack 57c5f13, `packages/sdk/src/transaction/Beef.ts:1210`) writes the subject last (`:385-388`, `:1390`); the refusal goes when the door finds the subject by its txid, as the readers of both libraries do. A send one of whose message ids is stored is the duplicate (ERR_DUPLICATE_MESSAGE) before the wallet is asked, whatever payment it carries. A payment the wallet does not accept is one its own refusal says the payer's bytes cause: nothing was charged or stored; send again later, or with another payment.",
             "content": { "application/json": {
                 "schema": { "$ref": "#/components/schemas/ErrorResponse" },
                 "examples": {
@@ -765,7 +765,26 @@ fn send_message_responses() -> Value {
                     "invalidRecipient": { "value": { "status": "error", "code": "ERR_INVALID_RECIPIENT_KEY", "description": "Invalid recipient key: not-a-key" } },
                     "messageIdMismatch": { "value": { "status": "error", "code": "ERR_MESSAGEID_COUNT_MISMATCH", "description": "Provided 1 messageId for 2 recipients. Provide one messageId per recipient (same order)." } },
                     "duplicateMessage": { "value": { "status": "error", "code": "ERR_DUPLICATE_MESSAGE", "description": "Duplicate message." } },
-                    "missingPayment": { "value": { "status": "error", "code": "ERR_MISSING_PAYMENT_TX", "description": "Payment transaction data is required for payable delivery." } }
+                    "missingPayment": { "value": { "status": "error", "code": "ERR_MISSING_PAYMENT_TX", "description": "Payment transaction data is required for payable delivery." } },
+                    "subjectNotLast": { "value": { "status": "error", "code": "ERR_SUBJECT_NOT_LAST", "description": "This door judges the transaction written last: write the subject last. The Atomic prefix names 6f1a…; the transaction written last is 09b4….", "subject": "6f1a…", "last": "09b4…" } },
+                    "refusedByWallet": { "value": crate::handoff::wallet_did_not_take().0 }
+                }
+            }}
+        },
+        "409": {
+            "description": "The delivery-fee payment was already used for another send: a delivery-fee payment serves one send, claimed for it in the batch that stores the send's rows (ERR_PAYMENT_USED, with `txid` and `outputIndex`, the outpoint the door judged). Nothing is handed to the wallet, announced or stored. Pay again for a new send. The same send again (the same sender, box, recipients, message ids and message) is answered as it was the first time.",
+            "content": { "application/json": {
+                "schema": {
+                    "allOf": [
+                        { "$ref": "#/components/schemas/ErrorResponse" },
+                        { "type": "object", "properties": {
+                            "txid": { "type": "string" },
+                            "outputIndex": { "type": "integer" }
+                        } }
+                    ]
+                },
+                "examples": {
+                    "paymentUsed": { "value": crate::handoff::payment_used(&"ab".repeat(32), 0).0 }
                 }
             }}
         },
@@ -787,7 +806,7 @@ fn send_message_responses() -> Value {
         "413": payment_size_response(),
         "408": body_timeout_response(),
         "429": {
-            "description": "The sender's send budget for the window is spent (ERR_SEND_BUDGET, with `windowStart`, `windowSecs`, `retryAt`); or (0.8.1, under `HUB_STORE = \"sql\"`) a recipient's mailbox holds 10,000 unacknowledged rows or 1 GiB of their text (ERR_INBOX_QUOTA_EXCEEDED, the reference's quota refusal, with `resource` (`messages` or `bytes`), `limit`, `held`, `recipient` and `freedBy`). Nothing is stored for that recipient; rows stored for the recipients before it stay, so a resend with the same message ids meets the duplicate answer for those.",
+            "description": "The sender's send budget for the window is spent (ERR_SEND_BUDGET, with `windowStart`, `windowSecs`, `retryAt`); or (0.8.1, under `HUB_STORE = \"sql\"`) a recipient's mailbox holds 10,000 unacknowledged rows or 1 GiB of their text (ERR_INBOX_QUOTA_EXCEEDED, the reference's quota refusal, with `resource` (`messages` or `bytes`), `limit`, `held`, `recipient` and `freedBy`). Nothing is stored for that recipient; rows stored for the recipients before it stay, so a resend with the same message ids meets the duplicate answer for those. A send that owes a delivery fee is answered so before the wallet is asked, and nothing of it is charged or stored: its rows are D1 rows with their claim, not counted toward the mailbox's bound.",
             "content": { "application/json": {
                 "schema": { "$ref": "#/components/schemas/ErrorResponse" },
                 "examples": {
@@ -805,11 +824,34 @@ fn send_message_responses() -> Value {
             }}
         },
         "500": {
-            "description": "Internal server error; or (0.8.1) the operator's `HUB_STORE` is not `kv`, `sql` or `kv-drain` (ERR_HUB_STORE_INVALID, on every request until it is).",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+            "description": "Internal server error; or (0.8.1) the operator's `HUB_STORE` is not `kv`, `sql` or `kv-drain` (ERR_HUB_STORE_INVALID, on every request until it is); or a send that owes a delivery fee whose batch the store did not take, not transient by the store's own classification (ERR_INTERNAL, `the send was not stored`, never the store's own words).",
+            "content": { "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" },
+                "examples": {
+                    "sendNotStored": { "value": crate::routes::send_message::outcome_to_http(crate::routes::send_message::SendOutcome::InternalError { detail: "the send was not stored".into() }).0 }
+                }
+            }}
         },
-        "503": bodies_full_response()
+        "503": send_unavailable_response()
     })
+}
+
+/// The 503 of `/sendMessage`: the bodies in hand (`bodies_full_response`);
+/// and, for a send that owes a delivery fee, the payment's claim or the
+/// send's message ids that could not be read, and a batch the store did not
+/// take (0.8.12).
+fn send_unavailable_response() -> Value {
+    let mut response = bodies_full_response();
+    response["description"] = json!(format!(
+        "{} Or, for a send that owes a delivery fee: the payment's claim, or the send's message ids, could not be read (ERR_PAYMENT_UNAVAILABLE; the claim's table not migrated among the reasons): the send was not served, and nothing was charged or stored; or the send's batch was not stored and the store calls it transient (ERR_D1_UNAVAILABLE, with `Retry-After`): send the same request again (the answer says so when the host's wallet took its payment); or, under `HUB_STORE = \"sql\"` or `\"kv-drain\"`, a recipient's mailbox could not be asked before the wallet (ERR_D1_UNAVAILABLE, with `Retry-After`): nothing was charged or stored. None carries the store's own words.",
+        bodies_full_text()
+    ));
+    let examples = &mut response["content"]["application/json"]["examples"];
+    examples["claimUnread"] = json!({ "value": crate::handoff::claim_unread().0 });
+    examples["sendNotStored"] = json!({ "value": crate::routes::send_message::outcome_to_http(
+        crate::routes::send_message::SendOutcome::TransientError { detail: "the send was not stored".into() }
+    ).0 });
+    response
 }
 
 /// The 408 of every authenticated route: a body that did not arrive within

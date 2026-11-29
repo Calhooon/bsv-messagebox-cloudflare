@@ -54,14 +54,16 @@ is no verdict on the payment: the payment is not judged.
 | HTTP | Word | Meaning |
 |---|---|---|
 | 400 | `ERR_INVALID_PAYMENT` | Invalid bytes, spend, output or merkle-root refusal; byte errors name offset and kind. |
-| 400 | `ERR_INSUFFICIENT_PAYMENT` | The delivery output pays less than the fee. |
+| 400 | `ERR_INSUFFICIENT_PAYMENT` | The delivery output pays less than the fee; or the host's wallet did not take the payment, for a reason the payer's own bytes cause (`handoff::PAYER_REFUSALS`) or by its answer `accepted: false`: nothing was charged; send again later, or with another payment. The send is refused and nothing is stored. Every other answer of the wallet is the host's own, and the fee is deferred. |
+| 400 | `ERR_SUBJECT_NOT_LAST` | This door judges the transaction written last: write the subject last. The Atomic prefix names another transaction than the one written last (`subject`, `last`); the bytes may be valid, and the door asks for them in that order. No honest writer is turned away: bsv-rs 0.8.15's `Beef::to_binary_atomic` (`src/transaction/beef.rs:981`) puts the subject last (`:1068-1073`), and `@bsv/sdk`'s `Beef.toBinaryAtomic` (bsv-blockchain/ts-stack 57c5f13, `packages/sdk/src/transaction/Beef.ts:1210`) writes the subject last (`:385-388`, `:1390`). The refusal goes when the door finds the subject by its txid, as the readers of both libraries do. |
 | 408 | `ERR_AUTH_BODY_TIMEOUT` | Any authenticated route, and `/push`, `/session/attest` and `/broadcast` after their bearer: the request's body did not arrive within 30 seconds, the longest this host waits for one. Nothing of the request is done. Unsigned (no caller is authenticated yet). |
+| 409 | `ERR_PAYMENT_USED` | The delivery-fee payment was already used for another send (`txid`, `outputIndex`): a delivery-fee payment serves one send. Nothing is handed to the wallet, announced or stored. Pay again for a new send. The same send again is answered as it was the first time, and a send whose message id is stored is answered `ERR_DUPLICATE_MESSAGE` before the wallet is asked, whatever send its payment is claimed for. |
 | 413 | `ERR_BODY_TOO_LARGE` | Any authenticated route: the request's body is over this host's bound for one request, 12,582,912 bytes (12 MiB, `validation::SEND_BODY_BYTES`). A declared `Content-Length` over it is answered before the body is read, and the read stops one byte past it. `{status, code, description}`; the description names the body's size where it is known and says "more than" the bound where the read stopped. On `/sendMessage` it names the send (`The send is 12582913 bytes and the relay reads at most 12582912 in one request.`); on every other authenticated route, the request's body (`The request's body is 12582913 bytes and the relay reads at most 12582912 in one request.`). A body over the figure is answered before the caller is authenticated, so that answer carries no BRC-104 signature; a client that requires signed answers reports it as an unsigned answer, with the status 413 and the code `ERR_BODY_TOO_LARGE` in the answer itself. Also a payment a box keeps unjudged that is over its row's bound. On `/push`, `/session/attest` and `/broadcast`, after their bearer: the body is over the route's figure (`/push` 12,583,040 bytes, `/session/attest` 16,384, `/broadcast` 1,049,600; [src/body_bounds.rs](src/body_bounds.rs) says why), the description naming the route and its figure (`The /broadcast body is 1049601 bytes and the relay reads at most 1049600 of it in one request.`), before the body is read where its declared length is over. |
 | 413 | `ERR_PAYMENT_SIZE` | Not judged: the payment's bytes (its BEEF as bytes, inline in any shape of `tx` or uploaded) are over this host's bound (`budget`, the figure in force: `[limits] payment_bytes`, 614,400 bytes by default; `size` the payment's bytes). Refused from the encoding's or the stored length before any of it is parsed; the door keeps no state of the reading and no spool for it. A bound of this host, not a rule of the chain, and no verdict on the payment: pay with other coins. A send whose first message id is already stored answers `ERR_DUPLICATE_MESSAGE` instead. The figure is provisional: it is read again at each bsv-rs pin of this crate and raised to the door's natural figure when a pin allows it. Each refusal is logged for the operator (`AUDIT payment.not_judged`). |
 | 422 | `ERR_PAYMENT_WORK` | Local work budget exhausted; validity remains undetermined. |
 | 422 | `ERR_PAYMENT_MEMORY` | Not judged: this host declined memory for a script of an unproven transaction in the payment's BEEF, the payment itself or one of its ancestors, at its stack-memory bound (1,000,000 bytes per stack, named in `budget`) or for a step. The bound is this host's, not a rule of the chain, and the answer is no verdict on the payment. `txid` and `input` name that transaction and input; the `description` is one sentence that says so. The way out, the free one first: present the payment again once that transaction has its proof (a transaction with its own proof is not run), or pay with other coins. Each decline is logged for the operator (`AUDIT payment.not_judged`). |
 | 500 | `ERR_SERVER_MISCONFIGURED` | No header service is configured. |
-| 503 | `ERR_PAYMENT_UNAVAILABLE` | Header service could not answer; retry. |
+| 503 | `ERR_PAYMENT_UNAVAILABLE` | The header service could not answer: send the same request again. Or the payment's claim, or the send's message ids, could not be read (the claim's table not migrated among the reasons): the send was not served, and nothing was charged or stored. |
 | 503 | `ERR_PAYMENT_PENDING` | Reading paused; repeat the same request to resume. |
 | 503 | `ERR_PAYMENT_CHANGED` | Object changed between verification and hand-off. |
 | 503 | `ERR_AUTH_BODIES_FULL` | Any authenticated route, and `/push`, `/session/attest` and `/broadcast` after their bearer: this host is holding as many request bodies as it reads at once; send the same request again after the `Retry-After` seconds. A bound of this host, not a fault of the request. Unsigned (no caller is authenticated yet). |
@@ -173,6 +175,13 @@ Nothing enqueues in 0.8.0: the consumer is ready for the release that moves
 the live mailbox into the recipient's hub, and every route still reads D1. A
 rollback to 0.7.1 is whole: 0.7.1 binds no queue and never reads the column.
 
+The fee claims (0.8.12). Migration 0012 adds the table `fee_claims` and
+nothing else; it is forward only (nothing dropped or renamed). Apply it with
+the same `wrangler d1 migrations apply` before the Worker of 0.8.12 serves:
+a Worker without the table answers every send that owes a delivery fee 503
+`ERR_PAYMENT_UNAVAILABLE` before the wallet is asked, and nothing is charged
+or stored.
+
 A second environment (a beta Worker beside a production one) needs its own
 queue and its own consumer, because a queue has one consumer Worker and the
 consumer writes its batches through its own D1 binding: a shared queue would
@@ -186,7 +195,12 @@ template's settings (`max_batch_size = 100`, `max_batch_timeout = 2`,
 
 The listing's and the acknowledge's worst wait (message box #22). Each of the
 two is bounded on its own: a D1 read that stalls on every attempt costs
-6,150 ms and answers 503 `ERR_D1_UNAVAILABLE` with `Retry-After`. A client
+6,150 ms and answers 503 `ERR_D1_UNAVAILABLE` with `Retry-After`. A send that
+owes a delivery fee whose batch the store did not take answers 503
+`ERR_D1_UNAVAILABLE` (with `Retry-After`) or 500 `ERR_INTERNAL`, by the store's
+own classification, saying `the send was not stored` (and, when the host's
+wallet took the payment in the request, that it did, and to send the same
+request again), and never the store's own words. A client
 that lists and then acknowledges may meet both bounds in a row, so its worst
 wait before either answer arrives is two bounds (and a listing whose box read
 answers slowly before its row read stalls is two reads in series, up to
@@ -206,9 +220,17 @@ template:
   `MESSAGE_HUB_SQL`, stores each unpaid send in the recipient hub's mailbox
   (bounded at 10,000 unacknowledged rows and 1 GiB per identity, past which a
   send answers 429 `ERR_INBOX_QUOTA_EXCEEDED`), and archives each change to D1
-  through `relay-archive`; `kv-drain`, the rollback of `sql`, routes as `kv`
+  through `relay-archive`. A send that owes a delivery fee stores its rows in
+  D1 with their claim, in one batch, as on every host; before the wallet is
+  asked, each recipient's mailbox is asked whether it holds one of the send's
+  message ids (400 `ERR_DUPLICATE_MESSAGE`) and whether it is at its bound
+  (the 429), and nothing is charged or stored on either answer. Paid rows are
+  not counted toward the bound; the hub lists them with its own rows and
+  acknowledges them in D1; `kv-drain`, the rollback of `sql`, routes as `kv`
   and also lists and acknowledges the rows each identity's `MessageHubSql`
-  still holds. Any other value refuses every request with 500
+  still holds, and before the wallet asks each recipient's mailbox whether it
+  holds one of a paid send's message ids (400 `ERR_DUPLICATE_MESSAGE`; not its
+  bound, as no send stores a row there). Any other value refuses every request with 500
   `ERR_HUB_STORE_INVALID` naming the var. A change of the var is a new
   version, not a class change, so `wrangler rollback` between two versions
   that both carry `v5` stays allowed. A deploy restarts every hub and
@@ -222,7 +244,8 @@ The code also reads names the template does not set: the `BROADCAST_TOKEN`
 secret (the bearer of `/push`, `/broadcast` and `/session/attest`), the
 `BROADCAST_REGISTRY` Durable Object (the `/broadcast` subscriber registry),
 `ARC_URL` and `ARC_API_KEY` (the broadcaster a verified payment is announced
-to), and `RETAIN_BOX_PREFIXES` (the transcript-retained box class). A deployment
+to once the send is stored; its word is written into the rows that carry the
+payment, `payment.announced`), and `RETAIN_BOX_PREFIXES` (the transcript-retained box class). A deployment
 that uses those features declares them itself.
 
 The ICE credentials of a WebRTC hand are off until `TURN_CREDENTIALS = "on"`.
