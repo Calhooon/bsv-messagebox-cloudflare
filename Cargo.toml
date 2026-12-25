@@ -1,6 +1,6 @@
 [package]
 name = "bsv-messagebox-cloudflare"
-version = "0.8.12"
+version = "0.8.13"
 description = "A BSV messaging relay on Cloudflare Workers: BRC-31 authentication, delivery permissions, paid delivery, D1 storage and hibernatable WebSockets."
 license = "MIT"
 repository = "https://github.com/Calhooon/bsv-messagebox-cloudflare"
@@ -62,41 +62,35 @@ ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
 # (`body_bounds::auth_body_bounds`).
 bsv-middleware-cloudflare = "=0.7.8"
 bsv-middleware-core = "=0.4.7"
-# The SDK and the streaming BEEF reader (0.4.0: `verify_stream`, `BeefDecoder`,
-# `StreamVerifier`, `Cursor`; 0.4.1: a transaction with no input is invalid
-# bytes, `Kind::NoInputs`; 0.4.3: a transaction with no output is invalid
-# bytes, `Kind::NoOutputs`, #59; 0.4.4: the spend linear in its inputs and a
-# clock between inputs, `step_until` and `Timed::Paused`, the cursor standing
-# inside a transaction, bsv-low #591). Pinned exactly: the door reads the subject's
-# offset out of the cursor's bytes (`beef_door::tip_of`), a layout of this
-# release. 0.4.5 adds a local per-input work budget and a named resource decline.
+# The SDK and the streaming BEEF reader (0.4.0: `verify_stream`,
+# `BeefDecoder`, `StreamVerifier`; 0.4.1: a transaction with no input is
+# invalid bytes, `Kind::NoInputs`; 0.4.3: a transaction with no output is
+# invalid bytes, `Kind::NoOutputs`, #59; 0.4.4: the spend linear in its inputs
+# and a clock between inputs, `step_until` and `Timed::Paused`, bsv-low #591).
+# 0.4.5 adds a local per-input work budget and a named resource decline.
 # 0.6.0: the stack's line (the chain primitives in one home, the hashes and
 # HMAC the relay takes from `bsv_rs::primitives`). 0.6.1: the incremental
-# `primitives::hash::Sha256` (the inline spool key, no direct sha2). 0.7.0: the
-# signing digest is the node's dispatcher (`SigningContext::compute_sighash`).
-# 0.8.1 (a caret, one bsv-rs per lock): the atomic rule on the subject's graph
-# (BRC-95), the typed busy answer, `Error` non_exhaustive; the cursor's magic
-# is `BSC3` (`tip_of` reads it, and a `BSC2` cursor, the same layout up to the
-# fields it reads). 0.8.2 (0.8.1 of the relay): `Error::WalletTransport`, the
-# typed transport fault of a bare 5xx, a connection error or a timeout,
-# additive; nothing of the wire or the cursor moves. 0.8.11 (0.8.5 of the
-# relay): the floor at the newest patched 0.8; the cursor is still `BSC3`.
-# 0.8.12 (0.8.6 of the relay): the heap bound on BEEF linking
-# (GHSA-33fm-jcm5-4m3m); the cursor is still `BSC3`. 0.8.14 (0.8.7 of the
-# relay): the floor at the release that closes the 0.8.13 and 0.8.14
-# advisories; the cursor is still `BSC3`. 0.8.15 (0.8.11 of the relay): the
-# floor at 0.8.15; the cursor is still `BSC3`, and the door's own saved state
-# carries the magic `RMBD3` (`beef_door::STATE_MAGIC`). 0.8.16 (0.8.12 of the
-# relay): asked exactly. The door reads the stream reader's saved position, and
-# a relay release names the one bsv-rs version it was run on: a host takes a
-# newer bsv-rs together with the relay release that names it.
+# `primitives::hash::Sha256` (the inline spool key, no direct sha2). 0.7.0:
+# the signing digest is the node's dispatcher
+# (`SigningContext::compute_sighash`). 0.8.1 (a caret, one bsv-rs per lock):
+# the atomic rule on the subject's graph (BRC-95), the typed busy answer,
+# `Error` non_exhaustive. 0.8.2 (0.8.1 of the relay):
+# `Error::WalletTransport`, the typed transport fault of a bare 5xx, a
+# connection error or a timeout, additive; nothing of the wire moves. 0.8.11
+# (0.8.5 of the relay): the floor at the newest patched 0.8. 0.8.12 (0.8.6 of
+# the relay): the heap bound on BEEF linking (GHSA-33fm-jcm5-4m3m). 0.8.14
+# (0.8.7 of the relay): the floor at the release that closes the 0.8.13 and
+# 0.8.14 advisories. 0.8.15 (0.8.11 of the relay): the floor at 0.8.15. 0.8.16
+# (0.8.12 of the relay): asked exactly. A relay release names the one bsv-rs
+# version it was run on: a host takes a newer bsv-rs together with the relay
+# release that names it.
 bsv-rs = { version = "=0.8.16", features = ["auth", "wallet", "transaction", "wasm"] }
 # The shared payment check (P0-3): the six-word verdict, the BRC-29 script and
 # the header service as a trait. 0.6.1 refuses a reused derivation prefix
-# (M14); 0.6.2 asks bsv-rs ^0.8, so it is built on the relay's 0.8.1
-# and the words take the relay's own wallet and reader types. The door keeps its own reading (the
-# cursor at rest) and asks the middleware the output check on the subject
-# alone (`verify_payment_output_only`).
+# (M14); 0.6.2 asks bsv-rs ^0.8, so it is built on the relay's 0.8.1 and the
+# words take the relay's own wallet and reader types. The door keeps its own
+# reading and asks the middleware the output check on the subject alone
+# (`verify_payment_output_only`).
 bsv-middleware-rs = "0.6.2"
 # The header service is a trait of bsv-middleware-rs (`HeaderService`),
 # declared with async-trait; the box implements it over the HEADER_SERVICE

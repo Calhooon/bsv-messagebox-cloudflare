@@ -35,8 +35,9 @@
 //!
 //! The entries are the stack's runner's (`corpus/runners/rust-message-box/`):
 //! `verify_inline` on a hex carrier, `verify_at_rest` on an object read in
-//! 40-byte chunks in one request, and the same resumed with a slice of no
-//! time, one element per request. Every entry answers the same.
+//! 40-byte chunks in one request, and the same with a slice of no time: the
+//! first request stops after one element and the next reads the bundle whole.
+//! Every entry answers the same.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -266,8 +267,8 @@ fn at_rest_in(store: &Store, row: &Row, millis: u64) -> (Result<DoorVerdict, Doo
     unreachable!()
 }
 
-/// The answer of every entry, each the same; the requests the resumed entry
-/// took.
+/// The answer of every entry, each the same; the requests the entry whose
+/// first reading stops took.
 fn door_answer(row: &Row) -> (Result<DoorVerdict, DoorError>, u64) {
     if !row.sha256.is_empty() {
         assert_eq!(
@@ -280,8 +281,9 @@ fn door_answer(row: &Row) -> (Result<DoorVerdict, DoorError>, u64) {
     let (one, requests) = at_rest(row, u64::MAX);
     assert_eq!(requests, 1);
     assert_eq!(one, answer, "at rest, one request");
-    let (resumed, requests) = at_rest(row, 0);
-    assert_eq!(resumed, answer, "at rest, resumed");
+    let (again, requests) = at_rest(row, 0);
+    assert_eq!(requests, 2, "a reading that stops, then a whole one");
+    assert_eq!(again, answer, "at rest, read again");
     (answer, requests)
 }
 
@@ -338,13 +340,15 @@ impl Roots for AnyRoot {
 /// The rule alone: the structure pass's verdict is valid, after `elements`.
 fn the_rule_accepts(row: &Row, elements: u64) {
     let mut reader = StreamVerifier::structure_only(row.bytes, AnyRoot, None);
+    let mut read = 0;
     loop {
         if let Progress::Verdict(verdict) = reader.step().unwrap() {
             assert!(verdict.is_valid(), "{verdict:?}");
             break;
         }
+        read += 1;
     }
-    assert_eq!(reader.cursor().elements_read(), elements);
+    assert_eq!(read, elements);
 }
 
 /// The door's own refusal: the Atomic prefix names `subject`, and the
@@ -475,7 +479,7 @@ fn a_subject_written_before_the_transaction_it_spends_is_asked_for_last() {
         "the library's verdict names the prefix's subject: {verdict:?}"
     );
     // The door judges the transaction written last, so it asks for the
-    // subject there: inline, at rest in one request, and resumed.
+    // subject there: inline, at rest in one request, and read again.
     let (answer, _) = door_answer(&row);
     subject_not_last(&answer, &subject, &last);
 }

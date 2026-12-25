@@ -15,7 +15,7 @@
 //!   every root the BEEF names is the header's.
 //!
 //! Each goes through the door inline (the three shapes of `tx`) and from an
-//! object at rest (in one pass, and resumed at every element), and each has a
+//! object at rest (in one request, and after a reading that stopped), and each has a
 //! control beside it: the same frame, valid, accepted. A refusal is 400
 //! `ERR_INVALID_PAYMENT` naming the offset and the kind, and asks the header
 //! service nothing.
@@ -230,12 +230,12 @@ impl BeefStore for Store {
     }
 }
 
-/// The door on `beef` as an object at rest. `resumed` reads it in chunks
-/// smaller than an element with a slice of no time, so every request pauses
-/// after one element and the next continues from the saved cursor. The
+/// The door on `beef` as an object at rest. `stopped` reads it in chunks
+/// smaller than an element with a slice of no time, so the first request stops
+/// after one element and the next reads the bundle whole. The
 /// answer, the requests that were pending before it, how often the header
 /// service was asked, and whether a state was left behind.
-fn at_rest(beef: &[u8], root: &str, resumed: bool) -> (Answer, usize, usize, bool) {
+fn at_rest(beef: &[u8], root: &str, stopped: bool) -> (Answer, usize, usize, bool) {
     let beef = beef.to_vec();
     let asked = Arc::new(AtomicUsize::new(0));
     let headers = ChainHeaders {
@@ -249,14 +249,14 @@ fn at_rest(beef: &[u8], root: &str, resumed: bool) -> (Answer, usize, usize, boo
             .block_on(async {
                 let store = Store {
                     bytes: beef,
-                    chunk: if resumed { 40 } else { 64 * 1024 },
+                    chunk: if stopped { 40 } else { 64 * 1024 },
                     states: RefCell::new(HashMap::new()),
                 };
                 let clock = || 0u64;
                 let slices = Slices {
                     time: Slice {
                         clock: &clock,
-                        millis: if resumed { 0 } else { u64::MAX },
+                        millis: if stopped { 0 } else { u64::MAX },
                     },
                     lookups: usize::MAX,
                     inputs: u64::MAX,
@@ -315,10 +315,7 @@ fn a_spend_a_script_allows_is_accepted_inline_and_at_rest() {
     assert_eq!(at_rest(&bytes, &root, false), (Ok(FEE), 0, 1, false));
     let (answer, pending, asked, left) = at_rest(&bytes, &root, true);
     assert_eq!((answer, asked, left), (Ok(FEE), 1, false));
-    assert_eq!(
-        pending, 6,
-        "the BUMP and the two transactions, for the structure and then for the scripts"
-    );
+    assert_eq!(pending, 1, "one reading stops; the next is whole");
 }
 
 /// The parent's output is locked to a key and the subject offers no
@@ -333,7 +330,7 @@ fn an_unsigned_spend_is_refused_inline() {
 }
 
 /// The same object at rest: the same refusal in one request, and when the
-/// reading is resumed at every element; no state is left beside the object.
+/// first request's reading stops; no state is left beside the object.
 #[test]
 fn an_unsigned_spend_is_refused_at_rest() {
     let (bytes, root, starts) = spend_of(&locked_to_a_key());
@@ -342,12 +339,9 @@ fn an_unsigned_spend_is_refused_at_rest() {
     refused_naming(&answer, starts[1] + 5, "SpendRefused");
     assert_eq!((pending, asked, left), (0, 0, false));
     assert_eq!(answer, inline_answer, "the inline refusal, word for word");
-    let (resumed, pending, asked, left) = at_rest(&bytes, &root, true);
-    assert_eq!(resumed, answer, "the same refusal across requests");
-    assert_eq!(
-        pending, 5,
-        "the structure's three elements, then the output; the BUMP and the parent again, then the spend"
-    );
+    let (again, pending, asked, left) = at_rest(&bytes, &root, true);
+    assert_eq!(again, answer, "the same refusal across requests");
+    assert_eq!(pending, 1, "one reading stops; the next is whole");
     assert_eq!((asked, left), (0, false));
 }
 
@@ -360,7 +354,7 @@ fn a_payment_standing_on_the_proven_transaction_is_accepted_inline_and_at_rest()
     let (bytes, root, _) = ancestry(false);
     assert_eq!(inline(&bytes, &root), (Ok(FEE), 3));
     assert_eq!(at_rest(&bytes, &root, false), (Ok(FEE), 0, 1, false));
-    assert_eq!(at_rest(&bytes, &root, true), (Ok(FEE), 6, 1, false));
+    assert_eq!(at_rest(&bytes, &root, true), (Ok(FEE), 1, 1, false));
 }
 
 /// The subject spends a transaction with no input, beside a proven stranger
@@ -384,8 +378,8 @@ fn a_no_input_ancestry_beside_a_proven_stranger_is_refused_at_rest() {
     refused_naming(&answer, starts[1], "NoInputs");
     assert_eq!((pending, asked, left), (0, 0, false));
     assert_eq!(answer, inline_answer, "the inline refusal, word for word");
-    let (resumed, pending, asked, left) = at_rest(&bytes, &root, true);
-    assert_eq!(resumed, answer, "the same refusal across requests");
-    assert_eq!(pending, 2, "the BUMP and the stranger, then the refusal");
+    let (again, pending, asked, left) = at_rest(&bytes, &root, true);
+    assert_eq!(again, answer, "the same refusal across requests");
+    assert_eq!(pending, 1, "one reading stops; the next is whole");
     assert_eq!((asked, left), (0, false));
 }

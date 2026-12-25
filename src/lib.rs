@@ -32,7 +32,7 @@ mod types;
 pub mod validation;
 
 /// The payment door's reader (0.4.0): a payment's BEEF as a stream, one
-/// element in hand, a cursor at rest for an object in R2. Public beside
+/// element in hand; a bundle's verdict is one whole read's. Public beside
 /// `payments`, whose check takes its store and its slices.
 pub mod beef_door;
 mod beef_upload;

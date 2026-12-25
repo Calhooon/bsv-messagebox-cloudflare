@@ -2356,7 +2356,7 @@ type Spooled = (Result<Judged, (Value, u16)>, Option<String>, Vec<String>);
 
 /// The door on an inline `tx` through the spool, every request sent again
 /// until a verdict, with a clock that moves one millisecond a reading of it
-/// and a slice of one: each request reads about one element. The verdict,
+/// and a slice of one: the first request reads one element. The verdict,
 /// the key, and the pending answers' phases.
 fn inline_in_slices(world: &World, tx: &Value, chain: &Chain, fee: u64) -> Spooled {
     let headers = headers(chain);
@@ -2400,7 +2400,7 @@ fn inline_in_slices(world: &World, tx: &Value, chain: &Chain, fee: u64) -> Spool
 }
 
 #[test]
-fn an_inline_payment_that_pauses_at_the_slice_resumes_to_the_same_verdict() {
+fn an_inline_payment_that_stops_at_the_slice_is_read_again_to_the_same_verdict() {
     on_a_small_stack(|| {
         let chain = chain_atomic_beef(300, 0);
         let tx = json!({ "beef": base64::engine::general_purpose::STANDARD.encode(&chain.beef) });
@@ -2419,15 +2419,6 @@ fn an_inline_payment_that_pauses_at_the_slice_resumes_to_the_same_verdict() {
         let world = World::new();
         let (judged, key, phases) = inline_in_slices(&world, &tx, &chain, FEE);
         let key = key.expect("the bytes were put at rest");
-        let count = |phase: &str| phases.iter().filter(|p| *p == phase).count();
-        eprintln!(
-            "handoff_at_rest: inline, {} bytes: {} pending ({} structure, {} scripts, {} roots)",
-            chain.beef.len(),
-            phases.len(),
-            count("structure"),
-            count("scripts"),
-            count("roots")
-        );
         let judged = judged.expect("the verdict");
         assert_eq!(
             (judged.satoshis, &judged.txid),
@@ -2438,10 +2429,10 @@ fn an_inline_payment_that_pauses_at_the_slice_resumes_to_the_same_verdict() {
             judged.stamp.as_ref().map(|s| s.size),
             Some(chain.beef.len() as u64)
         );
-        assert!(phases.len() > 100, "{} requests paused", phases.len());
-        assert!(
-            phases.iter().any(|p| p == "scripts"),
-            "it paused in the scripts"
+        assert_eq!(
+            phases,
+            ["structure"],
+            "one reading stops; the next is whole"
         );
         assert!(key.starts_with(&format!("{}/inline-", sender())), "{key}");
         assert_eq!(

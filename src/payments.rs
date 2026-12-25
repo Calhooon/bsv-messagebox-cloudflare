@@ -68,8 +68,8 @@ pub struct Judged {
 /// verified against the header service the `HEADER_SERVICE` binding or
 /// `HEADER_SERVICE_URL` names (0.3.29, 0.3.30); a deployment that names none
 /// refuses every payment that owes a delivery fee. An object at rest that one
-/// request cannot finish reading is answered 503 `ERR_PAYMENT_PENDING` with
-/// its cursor saved; the same request again continues.
+/// request cannot finish reading is answered 503 `ERR_PAYMENT_PENDING`; the
+/// same request again reads it whole, from its first byte.
 ///
 /// send: the send's digest (`handoff::send_digest`). A delivery-fee payment
 /// the door judged is claimed for that send (0.8.12): a payment claimed for
@@ -184,7 +184,7 @@ pub async fn process_payment(
             .map_err(counted)?,
             // An inline payment is spooled after its output and before its
             // scripts (0.4.4, bsv-low #591 H1), so the slice and the 503
-            // resume cover it as they cover an upload. Where no bucket is
+            // cover it as they cover an upload. Where no bucket is
             // bound it is read in the request, the output still first.
             None if store.bound() => {
                 let tx = payment.get("tx").ok_or_else(missing_tx)?;
@@ -671,8 +671,8 @@ async fn delivery_reading(
 /// The delivery check on a payment whose BEEF is an object at rest
 /// (`payment.beefR2Key`), for one request's slices
 /// (`beef_door::verify_at_rest`): the satoshis paid, a refusal, or 503
-/// `ERR_PAYMENT_PENDING` with how far the reading has come; the same request
-/// again continues from the saved cursor. No object at the key is 400
+/// `ERR_PAYMENT_PENDING` with how far the reading came; the same request
+/// again reads the object from its first byte. No object at the key is 400
 /// `ERR_BEEF_KEY_NOT_FOUND`, as before.
 #[allow(clippy::too_many_arguments)]
 pub async fn check_delivery_at_rest(
@@ -995,9 +995,9 @@ async fn forget_spool(env: &Env, store: &crate::beef_upload::R2Store<'_>, key: &
 /// request (no script runs for a body that pays nothing, and nothing is put
 /// at rest for it); a payment that pays is spooled to
 /// `beef_door::inline_spool_key` with the relay as its reader, and read from
-/// there for its scripts and its roots in slices (`judge_delivery_at_rest`).
-/// The same request sent again finds its bytes at the same key and resumes
-/// from the saved cursor; the verdict is the verdict of the whole.
+/// there (`judge_delivery_at_rest`). The same request sent again finds its
+/// bytes at the same key and reads them from the first; the verdict is one
+/// whole read's.
 ///
 /// The answer, and the key the bytes rest at when they were put there.
 #[allow(clippy::too_many_arguments)]
@@ -1075,7 +1075,7 @@ pub async fn judge_delivery_inline_at_rest(
 }
 
 /// A verification that one request did not finish: 503, so a client that
-/// retries a 503 continues it, with the place the reading has come to.
+/// retries a 503 sends it again, with the place the reading came to.
 fn pending_answer(pending: &Pending) -> RouteResult {
     let description = if pending.roots > 0 {
         format!(
@@ -1084,7 +1084,7 @@ fn pending_answer(pending: &Pending) -> RouteResult {
         )
     } else if let Some(input) = pending.input {
         format!(
-            "The payment's BEEF is being verified ({}): {} elements read, and the scripts of the next, at byte {} of {}, run to its input {}. Send the same request again to continue from that input.",
+            "The payment's BEEF is being verified ({}): {} elements read, and the scripts of the next, at byte {} of {}, run to its input {}. Send the same request again to continue.",
             pending.phase.name(), pending.elements, pending.offset, pending.size, input
         )
     } else {
@@ -2726,39 +2726,20 @@ mod tests {
         use crate::beef_door::tests::MemStore;
         let bytes = over_the_old_door(FEE);
         let store = MemStore::with(R2_KEY, &bytes);
-        let mut offsets = Vec::new();
-        let mut phases = Vec::new();
-        let paid = loop {
-            match check_at_rest(&store, 0).await {
-                Ok(paid) => break paid,
-                Err((body, status)) => {
-                    assert_eq!(
-                        (status, body["code"].as_str()),
-                        (503, Some("ERR_PAYMENT_PENDING")),
-                        "{body}"
-                    );
-                    assert_eq!(body["size"], json!(bytes.len()));
-                    assert_eq!(body["elements"], json!(offsets.len() % 3 + 1));
-                    offsets.push(body["offset"].as_u64().unwrap());
-                    phases.push(body["phase"].as_str().unwrap().to_string());
-                }
-            }
-        };
-        assert_eq!(paid, FEE);
-        // The BUMP, the parent, the subject, read for the structure and
-        // then for the scripts (0.4.4); a last pass reads the end.
+        // The first request's slice ends after the BUMP; the next request,
+        // under the same slice, reads the object whole.
+        let (body, status) = check_at_rest(&store, 0).await.unwrap_err();
         assert_eq!(
-            phases,
-            ["structure"; 3]
-                .iter()
-                .chain(&["scripts"; 3])
-                .cloned()
-                .collect::<Vec<_>>()
+            (status, body["code"].as_str()),
+            (503, Some("ERR_PAYMENT_PENDING")),
+            "{body}"
         );
-        for read in offsets.chunks(3) {
-            assert!(read.windows(2).all(|w| w[0] < w[1]));
-            assert_eq!(read[2], bytes.len() as u64);
-        }
+        assert_eq!(body["phase"], "structure");
+        assert_eq!(body["elements"], 1);
+        assert_eq!(body["size"], json!(bytes.len()));
+        let offset = body["offset"].as_u64().unwrap();
+        assert!(0 < offset && offset < bytes.len() as u64, "{body}");
+        assert_eq!(check_at_rest(&store, 0).await, Ok(FEE));
     }
 
     // ---- 0.8.9: a payment's bytes held to payment_budget_bytes() at both doors ----
