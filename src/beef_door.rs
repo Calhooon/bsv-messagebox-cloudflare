@@ -3314,9 +3314,13 @@ pub(crate) mod tests {
             let (second, _) = three_roots(heights, satoshis);
             assert_eq!(first.len(), second.len());
             let before = headers.asked().len();
-            let one: Answer = Ok(inline(&second, &headers).await);
-            assert!(format!("{one:?}").contains(says), "{one:?}");
+            let AtRest::Done(alone) = whole(&MemStore::with(KEY, &second), &headers).await else {
+                panic!("a verdict");
+            };
             let asks = headers.asked()[before..].to_vec();
+            assert_eq!(alone, inline(&second, &headers).await);
+            let one: Answer = Ok(alone);
+            assert!(format!("{one:?}").contains(says), "{one:?}");
             let units = work_units_per_input();
             for millis in 1.. {
                 let slices = (millis, u64::MAX, 1);
