@@ -21,8 +21,8 @@
 //!
 //! The entries are the stack's runner's (`corpus/runners/rust-message-box/`):
 //! `verify_inline` on a hex carrier, `verify_at_rest` on an object read in
-//! 40-byte chunks in one request, and the same resumed with a slice of no
-//! time, one element per request.
+//! 40-byte chunks in one request, and the same with a slice of no time: the
+//! first request stops after one element and the next reads the bundle whole.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -208,11 +208,11 @@ fn lone_at_rest_is_accepted() {
 }
 
 #[test]
-fn lone_at_rest_resumed_is_accepted() {
+fn lone_at_rest_read_again_is_accepted() {
     let bytes = row(LONE, LONE_SHA256);
     let (verdict, requests) = at_rest(bytes, ROOT, 0);
     accepted(&verdict, bytes);
-    assert!(requests > 1, "one element per request: {requests}");
+    assert_eq!(requests, 2, "a reading that stops, then a whole one");
 }
 
 #[test]
@@ -230,11 +230,11 @@ fn lone_atomic_at_rest_is_accepted() {
 }
 
 #[test]
-fn lone_atomic_at_rest_resumed_is_accepted() {
+fn lone_atomic_at_rest_read_again_is_accepted() {
     let bytes = row(LONE_ATOMIC, LONE_ATOMIC_SHA256);
     let (verdict, requests) = at_rest(bytes, ROOT, 0);
     accepted(&verdict, bytes);
-    assert!(requests > 1, "one element per request: {requests}");
+    assert_eq!(requests, 2, "a reading that stops, then a whole one");
 }
 
 /// The proof handed to the output check is the payer's BUMP, not a pass: its

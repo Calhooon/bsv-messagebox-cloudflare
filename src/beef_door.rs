@@ -4,11 +4,9 @@
 //! the reader is reached (`payments::check_payment_size` inline,
 //! `verify_at_rest_within` at rest); the reader itself names no size.
 //!
-//! The reader is bsv-rs 0.4.5's `StreamVerifier`
-//! (`src/transaction/beef_stream.rs:2770-2950`): one step per element, a
-//! `Cursor` between any two, and under a budget a pause between two inputs
-//! of a transaction (`step_until`, `Timed::Paused`), the cursor then naming
-//! the input reached (`Cursor::input_reached`). What it holds is the element in hand and its
+//! The reader is bsv-rs's `StreamVerifier`: one step per element, and under a
+//! budget a stop between two elements or between two inputs of a transaction
+//! (`step_until`, `Timed::Paused`). What it holds is the element in hand and its
 //! index (one entry per element); what it refuses is invalid bytes, at an
 //! offset, by one of twenty kinds, none of which is a size or a count. The
 //! nineteenth is 0.4.1's: a transaction with no input is no transaction
@@ -24,15 +22,15 @@
 //! spend the interpreter refuses is refused here, at the input's offset
 //! (`SpendRefused`): a payment whose ancestry nobody signed is no payment.
 //! A LOCAL Work decline instead leaves validity undetermined and names the
-//! per-input budget and the work spent. The budget is reapplied after resume.
+//! per-input budget and the work spent. Every reading is given the budget.
 //! What that costs is said plainly: beside the index the reader keeps each
 //! transaction's outputs until an input of the BEEF spends them, so an
 //! output nothing in the BEEF spends is held to the end of the reading.
 //!
 //! The six words are bsv-middleware-rs 0.4.1's. Its `verify_payment` reads
 //! the whole payment in one pass (`verify_stream` behind a tee,
-//! `src/payment_core.rs:350-364`) and keeps no cursor, so a payment at rest
-//! could not be read across requests through it. The door reads the structure
+//! `src/payment_core.rs:350-364`), with no slice for one request. The door
+//! reads the structure
 //! and the scripts itself and hands the middleware the one thing its words
 //! are about: the subject transaction, for the output check
 //! (`verify_payment_output_only`). The order (0.4.4, bsv-low #591 H1): no
@@ -52,13 +50,19 @@
 //! from the JSON value the request carried; the BRC-31 layer, bsv-middleware-
 //! cloudflare 0.5.0, has read that body whole before the route runs, as it
 //! signs over it: `src/transport/cloudflare.rs:168-178`) and an object at rest
-//! (`BeefStore`, the R2 bucket in the Worker). Only bytes at rest can be
-//! resumed: `verify_at_rest` reads for one slice (of time, and of inputs
-//! run), saves the cursor beside the object and answers `Pending`; the next
-//! request continues from the cursor's offset. Since 0.4.4 the slice is asked
-//! between two inputs as well as between two elements, so a wide transaction
-//! pauses inside itself and the next request runs its scripts from the input
-//! reached, never from its first (bsv-rs 0.4.4, bsv-low #591 H1).
+//! (`BeefStore`, the R2 bucket in the Worker).
+//!
+//! A bundle's verdict is one whole read's (0.8.13). A reading is of the whole
+//! bundle, from its first byte, by one reader: no reader is started from
+//! another's place, and no reader's place is kept. The first request for an
+//! object at rest reads for one slice (of time, and of inputs run); a reading
+//! that stops short is dropped, the door saves beside the object only that it
+//! stopped, and answers `Pending`; the next request reads the bundle again
+//! from its first byte, with no slice. Only the header lookups are spread over
+//! more requests (`ROOT_LOOKUPS_PER_PASS`), each after a whole read of its own.
+//! The count of the roots carried is kept with the SHA-256 of the bytes it was
+//! counted over and of those roots (`Rest`), and serves them and no others: a
+//! bundle is `Verified` with every one of its own roots asked.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -78,15 +82,15 @@ use bsv_rs::primitives::hash::Sha256;
 use bsv_rs::primitives::sha256d;
 use bsv_rs::transaction::beef_stream::{display_hex, Hash32, SpendRefusal, Step};
 use bsv_rs::transaction::{
-    BeefDecoder, Cursor, Element, Headers, Progress, StreamVerifier, Timed, Verdict,
+    BeefDecoder, Element, Headers, Progress, StreamVerifier, Timed, Verdict,
 };
 use serde_json::Value;
 
 /// The bytes the door decodes from an inline payment at a time.
 const CHUNK: usize = 64 * 1024;
 
-/// The time one request reads an object at rest before it saves its cursor:
-/// a slice of the work, not a bound on it. A Worker's request has 30 s of CPU
+/// The time the first request for an object at rest reads before it stops: a
+/// slice of the work, not a bound on it (the next request reads the whole). A Worker's request has 30 s of CPU
 /// by default; the clock here is wall time read at each chunk of the object
 /// (it only moves at I/O), which is never less than the CPU spent.
 pub const VERIFY_SLICE_MILLIS: u64 = 15_000;
@@ -96,8 +100,8 @@ pub const VERIFY_SLICE_MILLIS: u64 = 15_000;
 /// those. A slice, not a bound.
 pub const ROOT_LOOKUPS_PER_PASS: usize = 500;
 
-/// The inputs whose scripts one request runs for an object at rest before it
-/// saves its place (0.4.4, bsv-rs 0.4.4's clock between inputs): the slice
+/// The inputs whose scripts the first request for an object at rest runs
+/// before it stops (0.4.4, bsv-rs 0.4.4's clock between inputs): the slice
 /// counted in work, beside the slice in time. A Worker's clock moves only at
 /// I/O, and between two inputs of a transaction in hand there is none, so the
 /// time slice alone never pauses inside a transaction there; this does. A
@@ -106,7 +110,7 @@ pub const ROOT_LOOKUPS_PER_PASS: usize = 500;
 /// `the_widest_element_at_0_4_4`), so 20,000 of them about 1.1 s.
 pub const SCRIPT_INPUTS_PER_PASS: u64 = 20_000;
 
-/// The weight one request's inputs may carry before it saves its place: each
+/// The weight the first request's inputs may carry before it stops: each
 /// input weighs the bytes of the transaction it is in (about: the bytes the
 /// reading fetched since the element before it). A signature over the
 /// original digest (no FORKID, or the CHRONICLE bit) serializes the whole
@@ -138,8 +142,7 @@ pub const DEFAULT_WORK_UNITS: u64 = 10_000_000;
 /// would pass it, or whose script's step is declined memory, is declined as a
 /// resource bound (`SpendRefusal::Resource`): the payment is unverifiable,
 /// answered 422 `ERR_PAYMENT_MEMORY` as a work decline is, and is not
-/// accepted. Like the work budget, it is not cursor state and is set on every
-/// reader, a resumed one included.
+/// accepted. Like the work budget, it is set on every reader the door builds.
 pub const STACK_MEMORY_BYTES: usize = 1_000_000;
 
 /// The relay's build-time settings in wrangler.toml's `[limits]` (`build.rs`).
@@ -275,9 +278,10 @@ impl Chunks for CarrierChunks<'_> {
 
 /// What the verifier reads from: the one chunk the door has fetched and not
 /// yet handed over. Empty and not ended is `WouldBlock`: the door fetches the
-/// next chunk and steps again (`BeefStream::next_element` keeps its decoder
-/// across a failed read, bsv-rs 0.4.3 `beef_stream.rs:1570-1599`, and
-/// `StreamVerifier::step` latches no verdict on one, `:2721-2748`).
+/// next chunk and steps the same reader again (`BeefStream::next_element`
+/// keeps its decoder across a failed read, bsv-rs 0.4.3
+/// `beef_stream.rs:1570-1599`, and `StreamVerifier::step` latches no verdict on
+/// one, `:2721-2748`).
 #[derive(Clone, Default)]
 struct Feed(Rc<RefCell<FeedState>>);
 
@@ -344,7 +348,7 @@ impl Headers for AskedAfter {
 }
 
 /// A slice of time for one request: the clock (milliseconds) and how long to
-/// read before the cursor is saved.
+/// read before the reading stops.
 pub struct Slice<'a> {
     pub clock: &'a dyn Fn() -> u64,
     pub millis: u64,
@@ -363,18 +367,104 @@ pub fn scripted_elements() -> u64 {
     SCRIPTED.with(Cell::get)
 }
 
+/// How far a reading has come, for the pending answer. It is told to the
+/// client and to nothing else: no reading starts from it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Reached {
+    /// The elements read.
+    elements: u64,
+    /// The input reached inside the transaction after them, when the reading
+    /// stopped between two inputs: the first whose script has not run.
+    input: Option<u32>,
+    /// The bytes those elements take, from the bundle's first.
+    offset: u64,
+}
+
+/// What a whole read of a valid bundle gives.
+#[derive(Debug)]
+struct Whole {
+    reached: Reached,
+    /// The SHA-256 of the bytes read, the bundle's first to its last.
+    bundle: Hash32,
+    /// The subject the library's verdict names (the Atomic prefix's), if any.
+    subject: Option<Hash32>,
+    /// The roots its BUMPs claim, each once, lowest height first.
+    roots: Vec<(u64, Hash32)>,
+    /// The transaction written last.
+    tip: Option<Tip>,
+}
+
 /// What one reading came to.
+#[derive(Debug)]
 enum Reading {
     /// The structure is valid and every unproven spend is one its script
-    /// allows; the cursor is the state at the stream's end, beside the
-    /// subject the library's verdict names (the Atomic prefix's), if any.
-    Valid(Cursor, Option<Hash32>),
+    /// allows.
+    Valid(Whole),
     /// Invalid bytes, or a spend the interpreter refused.
     Refused(Verdict),
-    /// The slice is spent; the cursor is the state between two elements, or,
-    /// inside a transaction, the state before it and the input reached
-    /// (`Cursor::input_reached`, bsv-rs 0.4.4).
-    Paused(Cursor),
+    /// The slice is spent, and the reading is over with no verdict: the next
+    /// one starts at the bundle's first byte.
+    Paused(Reached),
+}
+
+/// The elements of the bytes the reader is given, beside it: bsv-rs's verifier
+/// hands out no element it stepped, and the door needs the place of the
+/// transaction written last, the BUMP that proves it, and where each element
+/// ends. The library's own decoder over the same chunks; it judges nothing.
+#[derive(Default)]
+struct Outline {
+    decoder: BeefDecoder,
+    /// The decoder refused the bytes: the reader refuses them too.
+    refused: bool,
+    /// Where each element the reader has yet to step ends.
+    ends: VecDeque<u64>,
+    bumps: u64,
+    /// Each level-0 txid, and the earliest BUMP that carries it.
+    proven: HashMap<Hash32, u64>,
+    /// The last raw transaction: its txid and the offset of its leading byte.
+    last: Option<(Hash32, u64)>,
+}
+
+impl Outline {
+    /// The elements that end in `chunk`, the next of the bundle's bytes.
+    fn follow(&mut self, chunk: &[u8]) {
+        let mut input = chunk;
+        while !self.refused {
+            let element = match self.decoder.next(&mut input) {
+                Ok(Step::Element(element)) => element,
+                Ok(Step::NeedMore | Step::Done) => return,
+                Err(_) => {
+                    self.refused = true;
+                    return;
+                }
+            };
+            self.ends.push_back(self.decoder.offset());
+            match element {
+                Element::Bump(bump) => {
+                    for txid in bump.proven() {
+                        self.proven.entry(*txid).or_insert(self.bumps);
+                    }
+                    self.bumps += 1;
+                }
+                Element::Tx { offset, txid, .. } => self.last = Some((txid, offset)),
+                Element::TxidOnly { .. } => {}
+            }
+        }
+    }
+
+    /// The transaction written last, once the reader has stepped every
+    /// element. An outline that did not come to the same end as the reader is
+    /// an error, never an answer.
+    fn tip(&self) -> Result<Option<Tip>, String> {
+        if self.refused || !self.ends.is_empty() {
+            return Err("the bundle's outline is not the one verified".to_string());
+        }
+        Ok(self.last.map(|(txid, at)| Tip {
+            txid,
+            at,
+            proof: self.proven.get(&txid).copied(),
+        }))
+    }
 }
 
 /// The two readings of a payment (0.4.4, bsv-low #591 H1). The structure
@@ -392,9 +482,10 @@ enum Pass {
 /// When a request's slice began: the slice, the clock's reading then, and the
 /// inputs run since and their weight. One request's readings share it.
 struct Since<'a> {
-    slice: &'a Slice<'a>,
+    clock: &'a dyn Fn() -> u64,
+    millis: u64,
     started: u64,
-    /// The inputs one request runs before it pauses (`Slices::inputs`).
+    /// The inputs one request runs before it stops (`Slices::inputs`).
     inputs: u64,
     ran: Cell<u64>,
     /// The weight they may carry (`Slices::weight`).
@@ -404,13 +495,18 @@ struct Since<'a> {
 }
 
 impl<'a> Since<'a> {
-    fn now(slices: &'a Slices<'a>) -> Self {
+    /// The request's slices; or, when a reading of the object has stopped
+    /// before, none of them: this one reads the whole. The work each input
+    /// may cost is the same for both.
+    fn now(slices: &'a Slices<'a>, stopped_before: bool) -> Self {
+        let slice = |of: u64| if stopped_before { u64::MAX } else { of };
         Self {
-            slice: &slices.time,
+            clock: slices.time.clock,
+            millis: slice(slices.time.millis),
             started: (slices.time.clock)(),
-            inputs: slices.inputs,
+            inputs: slice(slices.inputs),
             ran: Cell::new(0),
-            weight: slices.weight,
+            weight: slice(slices.weight),
             weighed: Cell::new(0),
             work_units: slices.work_units,
         }
@@ -419,7 +515,7 @@ impl<'a> Since<'a> {
     fn spent(&self) -> bool {
         self.ran.get() >= self.inputs
             || self.weighed.get() >= self.weight
-            || (self.slice.clock)().saturating_sub(self.started) >= self.slice.millis
+            || (self.clock)().saturating_sub(self.started) >= self.millis
     }
 
     /// Asked between two inputs of a transaction (bsv-rs 0.4.4
@@ -432,55 +528,70 @@ impl<'a> Since<'a> {
     }
 }
 
-/// Reads `chunks` (positioned at the start, or at the cursor's offset) to a
-/// verdict, or until the slice is spent. The slice is looked at when a chunk
-/// is fetched, and the element in hand is then finished; and (0.4.4, bsv-rs
-/// 0.4.4) between two inputs of a transaction whose scripts run, where the
-/// reading pauses inside the transaction with at least one input run and the
-/// cursor names the input reached. So every reading that fetches a chunk or
-/// runs an input moves. A cursor resumes the pass it was saved in (the cursor
-/// carries whether spends are checked) and, paused inside a transaction, its
-/// scripts from the input reached, never from its first.
+/// Reads a bundle from its first byte (`chunks` stands there) to a verdict, or
+/// until the slice is spent. The slice is looked at when a chunk is fetched,
+/// and the element in hand is then finished; and (0.4.4, bsv-rs 0.4.4) between
+/// two inputs of a transaction whose scripts run. A reading that stops is
+/// over: its reader goes with it.
 async fn read(
-    from: Option<Cursor>,
     pass: Pass,
     chunks: &mut dyn Chunks,
     slice: Option<&Since<'_>>,
 ) -> Result<Reading, String> {
     let feed = Feed::default();
-    let mut verifier = match (from, pass) {
-        (Some(cursor), _) => StreamVerifier::resume(cursor, feed.clone(), AskedAfter),
-        (None, Pass::Structure) => StreamVerifier::structure_only(feed.clone(), AskedAfter, None),
-        (None, Pass::Scripts) => StreamVerifier::new(feed.clone(), AskedAfter, None),
+    let mut verifier = match pass {
+        Pass::Structure => StreamVerifier::structure_only(feed.clone(), AskedAfter, None),
+        Pass::Scripts => StreamVerifier::new(feed.clone(), AskedAfter, None),
     };
-    // The work and memory budgets are local configuration, absent from the
-    // cursor. Set them after every construction, every resumed reader too.
+    // The work and memory budgets are local configuration, set on every
+    // reader.
     verifier.set_work_limit(Some(
         slice.map_or_else(work_units_per_input, |since| since.work_units),
     ));
     verifier.set_memory_limit(Some(STACK_MEMORY_BYTES));
+    let mut outline = Outline::default();
+    let mut bundle = Sha256::new();
+    let mut reached = Reached::default();
     // Where the element in hand began, in the bytes handed over: an input
     // weighs what was fetched since.
     let element_from = Cell::new(0u64);
+    // The inputs of the element in hand whose scripts have run: the verifier
+    // asks once before each input but the first.
+    let inputs_run = Cell::new(0u32);
     let mut between_inputs = || {
+        inputs_run.set(inputs_run.get().saturating_add(1));
         let bytes = feed.taken() - element_from.get();
         slice.is_some_and(|since| since.spent_another(bytes))
     };
     let mut pause = false;
     loop {
         match verifier.step_until(&mut between_inputs) {
-            Ok(Timed::Paused) => return Ok(Reading::Paused(verifier.cursor())),
+            Ok(Timed::Paused) => {
+                reached.input = Some(inputs_run.get());
+                return Ok(Reading::Paused(reached));
+            }
             Ok(Timed::Progress(Progress::Stepped)) => {
                 element_from.set(feed.taken());
+                inputs_run.set(0);
+                reached.elements += 1;
+                reached.offset = outline.ends.pop_front().unwrap_or(reached.offset);
                 if pass == Pass::Scripts {
                     SCRIPTED.with(|n| n.set(n.get() + 1));
                 }
                 if pause {
-                    return Ok(Reading::Paused(verifier.cursor()));
+                    return Ok(Reading::Paused(reached));
                 }
             }
-            Ok(Timed::Progress(Progress::Verdict(Verdict::Valid { subject, .. }))) => {
-                return Ok(Reading::Valid(verifier.cursor(), subject))
+            Ok(Timed::Progress(Progress::Verdict(Verdict::Valid { subject, mut roots }))) => {
+                roots.sort_unstable();
+                roots.dedup();
+                return Ok(Reading::Valid(Whole {
+                    reached,
+                    bundle: bundle.finalize(),
+                    subject,
+                    roots,
+                    tip: outline.tip()?,
+                }));
             }
             Ok(Timed::Progress(Progress::Verdict(refused))) => {
                 return Ok(Reading::Refused(refused))
@@ -488,7 +599,11 @@ async fn read(
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 pause |= slice.is_some_and(Since::spent);
                 match chunks.next().await? {
-                    Some(chunk) => feed.push(chunk),
+                    Some(chunk) => {
+                        outline.follow(&chunk);
+                        bundle.update(&chunk);
+                        feed.push(chunk);
+                    }
                     None => feed.end(),
                 }
             }
@@ -659,96 +774,16 @@ fn malformed(what: impl Into<String>) -> PaymentVerdict {
     PaymentVerdict::Unverifiable(UnverifiableReason::MalformedTransaction(what.into()))
 }
 
-/// The subject of a reading: the last raw transaction it folded, the offset
-/// of its leading byte, and, when it is mined, the place in the BEEF of the
-/// BUMP that proves it.
+/// The subject of a reading: the transaction written last, the offset of its
+/// leading byte, and, when it is mined, the place in the BEEF of the earliest
+/// BUMP that proves it (0.5.6, W19). The door holds the bytes it then fetches
+/// to this txid (`subject_raw`) and the BUMP it fetches to its place
+/// (`bump_bytes`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Tip {
     txid: Hash32,
     at: u64,
     proof: Option<u64>,
-}
-
-/// The tip of a reading: the subject. bsv-rs's verifier does not hand out
-/// the element it stepped, so this is read from the cursor's own bytes
-/// (`Cursor::to_binary`, `beef_stream.rs:2772-2908` at 0.8.1: the magic
-/// `BSC3`, the frame, then the index's `last_raw`, the same fields in the same
-/// order as 0.4.4's `BSC1` up to `last_raw`; 0.5.0 renamed the magic when it
-/// added the coinbase heights after them; a paused cursor appends after them,
-/// and the door reads a tip only at a reading's end). After `last_raw` come
-/// the index's BUMPs (height and root, by place) and its proven txids (each
-/// level-0 txid and the earliest BUMP that carries it, sorted by txid): the
-/// subject's entry there is the BUMP that proves it (0.5.6, W19). The door
-/// holds the bytes it then fetches to this txid (`subject_raw`) and the BUMP
-/// it fetches to its place (`bump_bytes`), so a cursor laid out otherwise is
-/// an error here and never a wrong answer.
-fn tip_of(cursor: &Cursor) -> Result<Option<Tip>, DoorError> {
-    tip_in(&cursor.to_binary())
-}
-
-/// The tip in a cursor's bytes. 0.8.1's `BSC3` is 0.5.0 to 0.8.0's `BSC2`
-/// up to the proven txids and differs only after them (the transactions'
-/// flags, `:2838`, then the input count and the atomic walk's edges,
-/// `:2869-2885`), which this does not read: a `BSC2` cursor reads here as
-/// 0.8.1's `Cursor::from_binary` reads it (`:2929-2931`), as `BSC3` with no
-/// edge.
-fn tip_in(bin: &[u8]) -> Result<Option<Tip>, DoorError> {
-    let short = || DoorError::Internal("the cursor's bytes are not the layout read".to_string());
-    let mut at = 0usize;
-    let mut take = |n: usize| {
-        let slice = bin.get(at..at.checked_add(n)?);
-        at += n;
-        slice
-    };
-    let magic = take(4).ok_or_else(short)?;
-    if magic != b"BSC3" && magic != b"BSC2" {
-        return Err(short());
-    }
-    take(1).ok_or_else(short)?; // spends checked
-    if take(1).ok_or_else(short)?[0] == 1 {
-        take(32).ok_or_else(short)?; // the subject the caller named
-    }
-    take(8 + 8 + 1 + 4).ok_or_else(short)?; // the frame: offset, elements, phase, version
-    if take(1).ok_or_else(short)?[0] == 1 {
-        take(32).ok_or_else(short)?; // the prefix's subject
-    }
-    take(8 + 8 + 8 + 8).ok_or_else(short)?; // BUMPs left, transactions left, steps, work
-    let (txid, subject_at) = match take(1).ok_or_else(short)?[0] {
-        0 => return Ok(None),
-        1 => {
-            let mut txid = [0u8; 32];
-            txid.copy_from_slice(take(32).ok_or_else(short)?);
-            let mut le = [0u8; 8];
-            le.copy_from_slice(take(8).ok_or_else(short)?);
-            (txid, u64::from_le_bytes(le))
-        }
-        _ => return Err(short()),
-    };
-    let bumps = varint(bin, &mut at).ok_or_else(short)?;
-    let width = usize::try_from(bumps)
-        .ok()
-        .and_then(|n| n.checked_mul(8 + 32))
-        .ok_or_else(short)?;
-    at = at.checked_add(width).ok_or_else(short)?; // the BUMPs' heights and roots
-    let proven = varint(bin, &mut at).ok_or_else(short)?;
-    let width = usize::try_from(proven)
-        .ok()
-        .and_then(|n| n.checked_mul(32 + 8))
-        .ok_or_else(short)?;
-    let entries = bin
-        .get(at..at.checked_add(width).ok_or_else(short)?)
-        .ok_or_else(short)?;
-    let proof = entries
-        .as_chunks::<{ 32 + 8 }>()
-        .0
-        .iter()
-        .find(|entry| entry[..32] == txid)
-        .map(|entry| u64::from_le_bytes(entry[32..].try_into().expect("eight bytes")));
-    Ok(Some(Tip {
-        txid,
-        at: subject_at,
-        proof,
-    }))
 }
 
 /// A CompactSize at `at`, `at` moved past it.
@@ -889,14 +924,6 @@ async fn bump_bytes<'o>(
         .ok_or_else(wrong)
 }
 
-/// The roots of a reading, each once, lowest height first.
-fn roots_of(cursor: &Cursor) -> Vec<(u64, Hash32)> {
-    let mut roots = cursor.index().roots().to_vec();
-    roots.sort_unstable();
-    roots.dedup();
-    roots
-}
-
 /// What asking the roots came to.
 enum Rooted {
     /// A word. `failed_at` is the place of the first root whose lookup could
@@ -981,32 +1008,6 @@ async fn roots_word(
     }
 }
 
-/// Where `paid_by` takes the subject an Atomic prefix names: the library's
-/// valid verdict, where the reading ended in hand (`Verdict::Valid`'s
-/// subject, `None` for a bundle with no prefix); or the bundle's own first
-/// bytes, where no reading ended in this request (the roots of a reading
-/// saved in an earlier one).
-#[derive(Debug, Clone, Copy)]
-enum SubjectFrom {
-    Verdict(Option<Hash32>),
-    Prefix,
-}
-
-/// The Atomic BEEF prefix (BRC-95): four bytes, then the subject's txid.
-const ATOMIC_PREFIX: [u8; 4] = [0x01, 0x01, 0x01, 0x01];
-
-/// The subject an Atomic prefix names, read from the bundle's own first
-/// bytes (BRC-95, a public wire format), when the bundle has one.
-async fn prefix_subject<'o>(
-    open: &impl AsyncFn(u64) -> Result<Box<dyn Chunks + 'o>, DoorError>,
-) -> Result<Option<Hash32>, DoorError> {
-    let lead = gather(open(0).await?.as_mut(), 36).await?;
-    Ok(match (lead.get(..4), lead.get(4..36)) {
-        (Some(magic), Some(txid)) if magic == ATOMIC_PREFIX => txid.try_into().ok(),
-        _ => None,
-    })
-}
-
 /// The proof the door hands on with its subject: the place of the BUMP that
 /// proves it, as the reading lists it, except for a transaction of exactly
 /// 64 bytes. The door does not take a subject of exactly 64 bytes as proven
@@ -1022,7 +1023,7 @@ fn proof_handed(tip: &Tip, raw: &[u8]) -> Option<u64> {
 /// the end; a mined subject's BUMP is read again from the start (0.5.6, W19).
 ///
 /// The door judges the transaction written last. A bundle whose Atomic prefix
-/// names another transaction (the subject `named` gives) is the door's own
+/// names another transaction (the subject the reading names) is the door's own
 /// refusal (0.8.12, `DoorError::SubjectNotLast`): write the subject last.
 /// bsv-rs's `Beef::to_binary_atomic` and `@bsv/sdk`'s `Beef.toBinaryAtomic`
 /// write the subject last. No honest writer is turned away: bsv-rs 0.8.15's
@@ -1034,21 +1035,16 @@ fn proof_handed(tip: &Tip, raw: &[u8]) -> Option<u64> {
 /// goes when the door finds the subject by its txid, as the readers of both
 /// libraries do.
 async fn paid_by<'o>(
-    cursor: &Cursor,
-    named: SubjectFrom,
+    whole: &Whole,
     terms: &Terms<'_>,
     open: impl AsyncFn(u64) -> Result<Box<dyn Chunks + 'o>, DoorError>,
 ) -> Result<Result<(Hash32, u64), PaymentVerdict>, DoorError> {
-    let Some(tip) = tip_of(cursor)? else {
+    let Some(tip) = &whole.tip else {
         return Ok(Err(PaymentVerdict::Unverifiable(
             UnverifiableReason::NoTransaction,
         )));
     };
-    let subject = match named {
-        SubjectFrom::Verdict(subject) => subject,
-        SubjectFrom::Prefix => prefix_subject(&open).await?,
-    };
-    if let Some(subject) = subject {
+    if let Some(subject) = whole.subject {
         if subject != tip.txid {
             return Err(DoorError::SubjectNotLast {
                 subject: display_hex(&subject),
@@ -1060,7 +1056,7 @@ async fn paid_by<'o>(
         gather(open(tip.at).await?.as_mut(), u64::MAX).await?,
         &tip.txid,
     )?;
-    let proof = match proof_handed(&tip, &raw) {
+    let proof = match proof_handed(tip, &raw) {
         Some(place) => Some(bump_bytes(&open, place).await?),
         None => None,
     };
@@ -1085,11 +1081,11 @@ async fn structure_and_output<'c>(
     carrier: &Carrier<'c>,
     terms: &Terms<'_>,
 ) -> Result<Result<(Hash32, u64), DoorVerdict>, DoorError> {
-    let (cursor, subject) = match read(None, Pass::Structure, &mut carrier.chunks(0), None)
+    let whole = match read(Pass::Structure, &mut carrier.chunks(0), None)
         .await
         .map_err(DoorError::Source)?
     {
-        Reading::Valid(cursor, subject) => (cursor, subject),
+        Reading::Valid(whole) => whole,
         Reading::Refused(refused) => return Ok(Err(refusal_word(refused))),
         Reading::Paused(_) => {
             return Err(DoorError::Internal(
@@ -1098,8 +1094,7 @@ async fn structure_and_output<'c>(
         }
     };
     Ok(paid_by(
-        &cursor,
-        SubjectFrom::Verdict(subject),
+        &whole,
         terms,
         async |at| -> Result<Box<dyn Chunks + 'c>, DoorError> {
             Ok(Box::new(carrier.chunks(at)) as Box<dyn Chunks + 'c>)
@@ -1114,7 +1109,7 @@ async fn structure_and_output<'c>(
 /// script, no root, no output. `None` when the bytes are a BEEF; the refusal
 /// naming them otherwise.
 pub async fn structure_inline(carrier: &Carrier<'_>) -> Result<Option<DoorVerdict>, DoorError> {
-    match read(None, Pass::Structure, &mut carrier.chunks(0), None)
+    match read(Pass::Structure, &mut carrier.chunks(0), None)
         .await
         .map_err(DoorError::Source)?
     {
@@ -1127,7 +1122,7 @@ pub async fn structure_inline(carrier: &Carrier<'_>) -> Result<Option<DoorVerdic
 }
 
 /// The inline payment through the door, in one request: the bytes are in the
-/// request and not at rest, so there is no cursor to come back to. The order
+/// request and not at rest, so there is no slice to stop at. The order
 /// is the at-rest door's: the structure, the output, the scripts, the roots.
 /// The route reads an inline payment so only where no bucket is bound; with
 /// one it is spooled after its output and read at rest
@@ -1147,11 +1142,11 @@ pub async fn verify_inline(
         Err(refused) => return Ok(refused),
     };
     // A payment that pays: its scripts, then its roots.
-    let cursor = match read(None, Pass::Scripts, &mut carrier.chunks(0), None)
+    let whole = match read(Pass::Scripts, &mut carrier.chunks(0), None)
         .await
         .map_err(DoorError::Source)?
     {
-        Reading::Valid(cursor, _) => cursor,
+        Reading::Valid(whole) => whole,
         Reading::Refused(refused) => return Ok(refusal_word(refused)),
         Reading::Paused(_) => {
             return Err(DoorError::Internal(
@@ -1159,7 +1154,7 @@ pub async fn verify_inline(
             ))
         }
     };
-    match roots_word(&roots_of(&cursor), 0, None, headers, satoshis).await {
+    match roots_word(&whole.roots, 0, None, headers, satoshis).await {
         Rooted::Word { word, .. } => Ok(judged(word, txid)),
         Rooted::Paused(_) => Err(DoorError::Internal(
             "the roots with no slice paused".to_string(),
@@ -1170,7 +1165,7 @@ pub async fn verify_inline(
 /// Where an inline payment is spooled before its scripts run (0.4.4,
 /// bsv-low #591 H1): `<sender's identity key>/inline-<sha256 of the BEEF>.beef`.
 /// The same request sent again names the same key, so it finds the bytes and
-/// the door's state beside them and resumes; the key is the sender's prefix
+/// the door's state beside them; the key is the sender's prefix
 /// (`beef_upload::key_is_owned_by`), and `/beef/upload-url` presigns only
 /// `<uuid>.beef`, so no upload is ever at it.
 pub async fn inline_spool_key(sender: &str, carrier: &Carrier<'_>) -> String {
@@ -1217,11 +1212,9 @@ pub fn state_key(key: &str) -> String {
     format!("door-state/{}", key)
 }
 
-/// The state's magic: `RMBD3` since 0.8.11, the release on bsv-rs 0.8.15.
-/// The layout behind it is the one `RMBD2` named from 0.4.4 to 0.8.10: a
-/// phase in place of 0.4.3's rooting flag. A state saved under another magic
-/// (`RMBD2`, or 0.4.3's `RMBD1`) is no state, and its reading starts over.
-const STATE_MAGIC: &[u8; 5] = b"RMBD3";
+/// The state's magic: `RMBD5` since 0.8.13. A state saved under another magic
+/// is no state, and its object is read as one no request has read.
+const STATE_MAGIC: &[u8; 5] = b"RMBD5";
 
 /// Where a reading at rest is (0.4.4, bsv-low #591 H1): the structure, then
 /// (for a payment whose output pays) the scripts, then the roots.
@@ -1233,20 +1226,6 @@ pub enum Phase {
 }
 
 impl Phase {
-    fn byte(self) -> u8 {
-        match self {
-            Phase::Structure => 0,
-            Phase::Scripts => 1,
-            Phase::Roots => 2,
-        }
-    }
-
-    fn of(byte: u8) -> Option<Self> {
-        [Phase::Structure, Phase::Scripts, Phase::Roots]
-            .into_iter()
-            .find(|phase| phase.byte() == byte)
-    }
-
     /// The word a pending answer names it by.
     pub fn name(self) -> &'static str {
         match self {
@@ -1257,52 +1236,70 @@ impl Phase {
     }
 }
 
-/// The door's state for one object at rest.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The door's state for one object at rest: that a reading of it stopped, or
+/// ended with roots still to ask. A count of roots carried is kept with what it
+/// was counted over, the bundle's bytes and the roots themselves, and serves
+/// nothing else, whatever the store says of the object. Nothing of the reading
+/// is in it: no verdict, no byte of the bundle and no place to read from. The
+/// default is the state of a reading that stopped: no root is carried.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Rest {
-    /// The object the state is of.
-    stamp: Stamp,
-    phase: Phase,
-    /// The roots asked and carried (`roots_of`'s order), in `Phase::Roots`.
+    /// The SHA-256 of the whole bytes the roots were read from.
+    bundle: Hash32,
+    /// The SHA-256 of the roots the count covers (`roots_digest`).
+    roots: Hash32,
+    /// The roots asked and carried, in `Whole::roots`'s order.
     roots_asked: u64,
-    cursor: Cursor,
+}
+
+/// The SHA-256 of an ordered list of roots: each its height, then its hash.
+fn roots_digest(roots: &[(u64, Hash32)]) -> Hash32 {
+    let mut sha = Sha256::new();
+    for (height, root) in roots {
+        sha.update(&height.to_le_bytes()).update(root);
+    }
+    sha.finalize()
 }
 
 impl Rest {
+    /// The state of a bundle whose first `carried` roots are carried.
+    fn carried(whole: &Whole, carried: usize) -> Self {
+        Self {
+            bundle: whole.bundle,
+            roots: roots_digest(&whole.roots[..carried]),
+            roots_asked: carried as u64,
+        }
+    }
+
+    /// The place of the first root of `whole` still to ask: past the count's
+    /// roots when `whole` is the very bytes and roots it was counted over, and
+    /// the first root otherwise. A count that leaves no root to ask is no
+    /// count.
+    fn first_to_ask(&self, whole: &Whole) -> usize {
+        usize::try_from(self.roots_asked)
+            .ok()
+            .filter(|asked| *asked < whole.roots.len() && *self == Self::carried(whole, *asked))
+            .unwrap_or(0)
+    }
+
+    /// The magic, the bundle's hash, the roots' hash, the count.
     fn to_binary(&self) -> Vec<u8> {
-        let cursor = self.cursor.to_binary();
-        let etag = self.stamp.etag.as_bytes();
-        let mut out = Vec::with_capacity(32 + etag.len() + cursor.len());
-        out.extend_from_slice(STATE_MAGIC);
-        out.push(self.phase.byte());
-        out.extend_from_slice(&self.stamp.size.to_le_bytes());
+        let mut out = STATE_MAGIC.to_vec();
+        out.extend_from_slice(&self.bundle);
+        out.extend_from_slice(&self.roots);
         out.extend_from_slice(&self.roots_asked.to_le_bytes());
-        out.extend_from_slice(&(etag.len() as u32).to_le_bytes());
-        out.extend_from_slice(etag);
-        out.extend_from_slice(&cursor);
         out
     }
 
-    /// The state from its bytes; anything else is no state, and the reading
-    /// starts over. So is a state whose cursor is `BSC2` (bsv-rs 0.5.0 to
-    /// 0.8.0): 0.8.1 reads it with none of the atomic walk's edges, and a
-    /// reading resumed from it can refuse a valid payment.
+    /// The state from its bytes; anything else is no state.
     fn from_binary(bin: &[u8]) -> Option<Self> {
         let rest = bin.strip_prefix(STATE_MAGIC)?;
-        let (head, rest) = rest.split_at_checked(1 + 8 + 8 + 4)?;
-        let u64_at = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().unwrap());
-        let etag_len = u32::from_le_bytes(head[17..21].try_into().unwrap()) as usize;
-        let (etag, cursor) = rest.split_at_checked(etag_len)?;
+        let (bundle, rest) = rest.split_first_chunk::<32>()?;
+        let (roots, rest) = rest.split_first_chunk::<32>()?;
         Some(Self {
-            stamp: Stamp {
-                size: u64_at(1),
-                etag: String::from_utf8(etag.to_vec()).ok()?,
-            },
-            phase: Phase::of(head[0])?,
-            roots_asked: u64_at(9),
-            cursor: Cursor::from_binary(cursor)
-                .ok()
-                .filter(|_| !cursor.starts_with(b"BSC2"))?,
+            bundle: *bundle,
+            roots: *roots,
+            roots_asked: u64::from_le_bytes(rest.try_into().ok()?),
         })
     }
 }
@@ -1334,7 +1331,7 @@ pub enum AtRest {
     /// service could not answer.
     Done(DoorVerdict),
     /// The slice is spent and the state is saved: the same request again
-    /// continues.
+    /// reads the object whole, or asks the roots still to ask.
     Pending(Pending),
     /// There is no object at the key.
     NotFound,
@@ -1344,20 +1341,23 @@ pub enum AtRest {
 pub struct Slices<'a> {
     pub time: Slice<'a>,
     pub lookups: usize,
-    /// The inputs whose scripts one request runs before it pauses
+    /// The inputs whose scripts the first request runs before it stops
     /// (`SCRIPT_INPUTS_PER_PASS`), asked between two inputs as the clock is.
     pub inputs: u64,
     /// The weight those inputs may carry, each the bytes of its transaction
     /// (`SCRIPT_WEIGHT_PER_PASS`).
     pub weight: u64,
-    /// LOCAL work per input, reapplied to the reader after every resume.
+    /// LOCAL work per input, set on every reader.
     pub work_units: u64,
 }
 
-/// The object at `key` through the door, for one slice: read from the saved
-/// cursor (or the start) as a stream, never held whole; on a pause the cursor
-/// is saved beside the object. A state of another upload of the object (a
-/// different size or etag) is dropped and the reading starts over.
+/// The object at `key` through the door, for one request: read from its first
+/// byte as a stream, never held whole. The first request reads for its slices;
+/// one that stops short says so beside the object, and a request that finds
+/// that reads the whole from the first byte with no slice. A saved count of
+/// roots carried serves the bytes it was counted over and no others (`Rest`);
+/// for any other bytes at the key every root is asked. `lookups` is the slice
+/// every request keeps.
 ///
 /// The order (0.4.4, bsv-low #591 H1): the structure is read to its end with
 /// no script run, the paying output judged on the subject, and only a payment
@@ -1451,112 +1451,101 @@ async fn door_at_rest(
     stamp: Stamp,
 ) -> Result<AtRest, DoorError> {
     let source = DoorError::Source;
-    let since = Since::now(slices);
     let state_key = state_key(key);
     let saved = store
         .load(&state_key)
         .await
         .map_err(source)?
-        .and_then(|bin| Rest::from_binary(&bin))
-        .filter(|rest| rest.stamp == stamp);
-    let (mut phase, mut from, mut roots_asked) = match saved {
-        Some(rest) => (rest.phase, Some(rest.cursor), rest.roots_asked as usize),
-        None => (Phase::Structure, None, 0),
-    };
-    // The subject alone is read again, one element; a mined subject's BUMP,
-    // one BUMP in hand.
-    let subject = async |at: u64| -> Result<Box<dyn Chunks>, DoorError> {
+        .and_then(|bin| Rest::from_binary(&bin));
+    let since = Since::now(slices, saved.is_some());
+    let open = async |at: u64| -> Result<Box<dyn Chunks>, DoorError> {
         store.open(key, at, &stamp).await.map_err(source)
     };
-    let pause = async |phase: Phase, cursor: Cursor, roots_asked: u64, roots: u64| {
-        let pending = Pending {
-            phase,
-            elements: cursor.elements_read(),
-            input: cursor.input_reached(),
-            offset: cursor.offset(),
-            size: stamp.size,
-            roots_asked,
-            roots,
-        };
-        let rest = Rest {
-            stamp: stamp.clone(),
-            phase,
-            roots_asked,
-            cursor,
-        };
+    // Every reading opens the object at its first byte.
+    let reading = async |pass: Pass| -> Result<Reading, DoorError> {
+        let mut chunks = open(0).await?;
+        read(pass, chunks.as_mut(), Some(&since))
+            .await
+            .map_err(source)
+    };
+    let pause = async |phase: Phase, reached: Reached, rest: Rest, roots: usize| {
         store
             .save(&state_key, rest.to_binary())
             .await
             .map_err(source)?;
-        Ok(AtRest::Pending(pending))
+        Ok(AtRest::Pending(Pending {
+            phase,
+            elements: reached.elements,
+            input: reached.input,
+            offset: reached.offset,
+            size: stamp.size,
+            roots_asked: rest.roots_asked,
+            roots: roots as u64,
+        }))
     };
     let done = async |verdict: DoorVerdict| {
         store.clear(&state_key).await.map_err(source)?;
         Ok(AtRest::Done(verdict))
     };
+    let whole = match reading(Pass::Structure).await? {
+        Reading::Valid(whole) => whole,
+        Reading::Refused(refused) => return done(refusal_word(refused)).await,
+        Reading::Paused(reached) => {
+            return pause(Phase::Structure, reached, Rest::default(), 0).await
+        }
+    };
+    let judged_bytes = whole.bundle;
+    // The output, before a script runs: the subject alone is read again, one
+    // element; a mined subject's BUMP, one BUMP in hand.
+    let paid = paid_by(&whole, terms, &open).await;
     // The door's own refusal ends the reading as a verdict does: its state
     // goes, and the same bytes again are read afresh.
-    let asked = async |answer: Result<Result<(Hash32, u64), PaymentVerdict>, DoorError>| {
-        if let Err(DoorError::SubjectNotLast { .. }) = &answer {
-            store.clear(&state_key).await.map_err(source)?;
-        }
-        answer
-    };
-    // The output word, when this request judged it.
-    let mut known = None;
-    // The subject the library's verdict names, when a reading ended valid in
-    // this request.
-    let mut named = SubjectFrom::Prefix;
-    while phase != Phase::Roots {
-        let pass = match phase {
-            Phase::Structure => Pass::Structure,
-            _ => Pass::Scripts,
-        };
-        let offset = from.as_ref().map_or(0, Cursor::offset);
-        let mut chunks = store.open(key, offset, &stamp).await.map_err(source)?;
-        match read(from.take(), pass, chunks.as_mut(), Some(&since))
-            .await
-            .map_err(source)?
-        {
-            Reading::Refused(refused) => return done(refusal_word(refused)).await,
-            Reading::Paused(cursor) => return pause(phase, cursor, 0, 0).await,
-            Reading::Valid(cursor, verdict) if phase == Phase::Structure => {
-                // The output, before a script runs.
-                let named = SubjectFrom::Verdict(verdict);
-                match asked(paid_by(&cursor, named, terms, &subject).await).await? {
-                    Ok(paid) => known = Some(paid),
-                    Err(word) => return done(word.into()).await,
-                }
-                phase = Phase::Scripts;
-            }
-            Reading::Valid(cursor, verdict) => {
-                phase = Phase::Roots;
-                from = Some(cursor);
-                roots_asked = 0;
-                named = SubjectFrom::Verdict(verdict);
-            }
-        }
+    if let Err(DoorError::SubjectNotLast { .. }) = &paid {
+        store.clear(&state_key).await.map_err(source)?;
     }
-    let cursor = from.ok_or_else(|| DoorError::Internal("the roots with no reading".into()))?;
-    let (txid, satoshis) = match known {
-        Some(paid) => paid,
-        None => match asked(paid_by(&cursor, named, terms, &subject).await).await? {
-            Ok(paid) => paid,
-            Err(word) => return done(word.into()).await,
-        },
+    let (txid, satoshis) = match paid? {
+        Ok(paid) => paid,
+        Err(word) => return done(word.into()).await,
     };
-    let roots = roots_of(&cursor);
-    match roots_word(&roots, roots_asked, Some(slices.lookups), headers, satoshis).await {
+    let whole = match reading(Pass::Scripts).await? {
+        Reading::Valid(whole) => whole,
+        Reading::Refused(refused) => return done(refusal_word(refused)).await,
+        Reading::Paused(reached) => {
+            return pause(Phase::Scripts, reached, Rest::default(), 0).await
+        }
+    };
+    // One verdict is of one bundle: the scripts and the roots are of the bytes
+    // whose output was judged.
+    if whole.bundle != judged_bytes {
+        return Err(DoorError::Source(
+            "the object changed while it was read".to_string(),
+        ));
+    }
+    let roots = whole.roots.len();
+    let from = saved.map_or(0, |rest| rest.first_to_ask(&whole));
+    match roots_word(&whole.roots, from, Some(slices.lookups), headers, satoshis).await {
         Rooted::Paused(place) => {
-            pause(Phase::Roots, cursor, place as u64, roots.len() as u64).await
+            pause(
+                Phase::Roots,
+                whole.reached,
+                Rest::carried(&whole, place),
+                roots,
+            )
+            .await
         }
         Rooted::Word {
             word,
             failed_at: Some(place),
         } => {
-            // A header service that could not answer keeps the state at the
-            // roots: the retry does not read the bytes again.
-            pause(Phase::Roots, cursor, place as u64, roots.len() as u64).await?;
+            // A header service that could not answer keeps the roots already
+            // carried: the retry asks from this one on.
+            pause(
+                Phase::Roots,
+                whole.reached,
+                Rest::carried(&whole, place),
+                roots,
+            )
+            .await?;
             Ok(AtRest::Done(judged(word, txid)))
         }
         Rooted::Word { word, .. } => done(judged(word, txid)).await,
@@ -1569,6 +1558,7 @@ pub(crate) mod tests {
     use bsv_rs::transaction::Kind;
     use serde_json::json;
     use std::cell::Cell;
+    use std::collections::BTreeSet;
     use std::sync::Mutex;
 
     pub(crate) fn varint(n: u64, out: &mut Vec<u8>) {
@@ -1795,7 +1785,7 @@ pub(crate) mod tests {
         let (bytes, _) = chain(5);
         let tx = json!(hex::encode(&bytes));
         let carrier = Carrier::of(&tx).unwrap();
-        let Reading::Valid(cursor, _) = read(None, Pass::Scripts, &mut carrier.chunks(0), None)
+        let Reading::Valid(whole) = read(Pass::Scripts, &mut carrier.chunks(0), None)
             .await
             .unwrap()
         else {
@@ -1805,7 +1795,7 @@ pub(crate) mod tests {
             txid: subject,
             at,
             proof,
-        } = tip_of(&cursor).unwrap().expect("a tip");
+        } = whole.tip.expect("a tip");
         assert_eq!(proof, None, "the subject is unproven");
         let raw = raw_tx(&[0; 32], FEE, PAID).len();
         assert_eq!(at as usize, bytes.len() - raw);
@@ -1819,59 +1809,53 @@ pub(crate) mod tests {
         assert!(subject_raw(bytes[at as usize - 1..].to_vec(), &subject).is_err());
     }
 
-    /// 0.8.1's cursor (`BSC3`) at every resume point of a reading, and the
-    /// same cursor as 0.8.0 wrote it (`BSC2`: no input count and no edges),
-    /// built the way bsv-rs 0.8.1's `a_bsc2_cursor_reads_as_bsc3_with_no_edges`
-    /// builds it. The tip read from either is the last transaction read,
-    /// at its leading byte, with the BUMP that proves it when it is proven.
-    #[test]
-    fn the_tip_of_a_bsc3_cursor_and_of_its_bsc2_form_at_every_resume_point() {
-        let links = 5;
-        let (bytes, _) = chain(links);
-        let mut reader = StreamVerifier::new(bytes.as_slice(), AskedAfter, None);
-        assert!(tip_in(&reader.cursor().to_binary()).unwrap().is_none());
-        // The BUMP, then each link.
-        assert!(matches!(reader.step().unwrap(), Progress::Stepped));
-        let mut last = 0u64;
-        for read in 1..=links {
-            if let Progress::Verdict(verdict) = reader.step().unwrap() {
-                assert!(verdict.is_valid(), "link {read}: {verdict:?}");
+    /// The tip is the last raw transaction written, at its leading byte, with
+    /// the earliest BUMP that carries it when it is proven; in both passes.
+    #[tokio::test]
+    async fn the_tip_is_the_transaction_written_last_and_the_earliest_bump_that_proves_it() {
+        async fn tip(bytes: &[u8], pass: Pass) -> Option<Tip> {
+            let tx = json!(bytes);
+            let carrier = Carrier::of(&tx).unwrap();
+            match read(pass, &mut carrier.chunks(0), None).await.unwrap() {
+                Reading::Valid(whole) => whole.tip,
+                other => panic!("a valid bundle: {other:?}"),
             }
-            let stored = reader.cursor().to_binary();
-            assert_eq!(&stored[..4], b"BSC3");
-            let tip = tip_in(&stored).unwrap().expect("a tip");
-            let at = tip.at as usize;
-            let len = raw_tx_len(&bytes[at..]).expect("a transaction");
-            assert_eq!(tip.txid, txid(&bytes[at..at + len]), "link {read}");
-            assert!(tip.at > last, "link {read}");
-            last = tip.at;
-            assert_eq!(tip.proof, (read == 1).then_some(0), "link {read}");
-            assert_eq!(
-                tip_of(&Cursor::from_binary(&stored).unwrap()).unwrap(),
-                Some(tip.clone())
-            );
-            // Between two elements: the input count, one edge list per link
-            // read (txid, count, its one prev), then `wanted`, absent.
-            let tail = 8 + 1 + read * (32 + 1 + 32) + 1;
-            let edges = &stored[stored.len() - tail..];
-            assert_eq!(edges[..8], (read as u64).to_le_bytes(), "link {read}");
-            assert_eq!(edges[8] as usize, read, "link {read}");
-            assert_eq!(edges[tail - 1], 0, "link {read}");
-            let mut bsc2 = b"BSC2".to_vec();
-            bsc2.extend_from_slice(&stored[4..stored.len() - tail]);
-            bsc2.push(0);
-            assert_eq!(tip_in(&bsc2).unwrap(), Some(tip.clone()), "link {read}");
-            let resumed = Cursor::from_binary(&bsc2).expect("0.8.1 reads BSC2");
-            assert_eq!(tip_of(&resumed).unwrap(), Some(tip), "link {read}");
         }
-        assert_eq!(
-            last as usize,
-            bytes.len() - raw_tx(&[0; 32], FEE, PAID).len()
-        );
-        // Any other leading word is no layout this reads.
-        let mut other = reader.cursor().to_binary();
-        other[..4].copy_from_slice(b"BSC1");
-        assert!(tip_in(&other).is_err());
+        let last = raw_tx(&[0; 32], FEE, PAID).len();
+        for pass in [Pass::Structure, Pass::Scripts] {
+            for links in 1..=5 {
+                let (bytes, _) = chain(links);
+                let at = bytes.len() - last;
+                assert_eq!(
+                    tip(&bytes, pass).await,
+                    Some(Tip {
+                        txid: txid(&bytes[at..]),
+                        at: at as u64,
+                        proof: (links == 1).then_some(0),
+                    }),
+                    "{links} links, {pass:?}"
+                );
+            }
+            // Carried by the second BUMP and by the third, which it names.
+            let raw = raw_tx(&[0x11; 32], FEE, PAID);
+            let id = txid(&raw);
+            let bumps = [(HEIGHT, [7; 32]), (HEIGHT + 1, id), (HEIGHT + 2, id)];
+            let mut bytes = beef(&bumps, &[(Some(2), raw)], None);
+            let expected = Some(Tip {
+                txid: id,
+                at: (bytes.len() - last) as u64,
+                proof: Some(1),
+            });
+            assert_eq!(tip(&bytes, pass).await, expected, "{pass:?}");
+            // A txid-only entry after it is no raw transaction.
+            let count_at = bytes.len() - last - 3;
+            assert_eq!(bytes[count_at], 1);
+            bytes[count_at] = 2;
+            bytes.push(2);
+            bytes.extend_from_slice(&id);
+            assert_eq!(tip(&bytes, pass).await, expected, "{pass:?}");
+            assert_eq!(tip(&beef(&[], &[], None), pass).await, None, "{pass:?}");
+        }
     }
 
     // ---- the inline door ----
@@ -2166,6 +2150,9 @@ pub(crate) mod tests {
         states: RefCell<HashMap<String, Vec<u8>>>,
         opened: RefCell<Vec<u64>>,
         chunk: Cell<usize>,
+        /// Bytes that take the object's place, under its etag, before the
+        /// opening of this number.
+        then: RefCell<Option<(usize, Vec<u8>)>>,
     }
 
     impl MemStore {
@@ -2218,6 +2205,10 @@ pub(crate) mod tests {
             from: u64,
             stamp: &Stamp,
         ) -> Result<Box<dyn Chunks>, String> {
+            let opened = self.opened.borrow().len();
+            if let Some((_, bytes)) = self.then.borrow_mut().take_if(|(at, _)| *at == opened) {
+                self.put(key, &bytes, &stamp.etag);
+            }
             let objects = self.objects.borrow();
             let (bytes, etag) = objects.get(key).ok_or("no object")?;
             if *etag != stamp.etag {
@@ -2322,138 +2313,70 @@ pub(crate) mod tests {
         }
     }
 
-    /// bsv-rs 0.5.0 renamed the cursor's magic `BSC1` to `BSC2` and refuses
-    /// the old one ("restart their reading"). A door state saved by the
-    /// relay on 0.4.x is no state on 0.6.0: the next pass reads the object
-    /// from its start and comes to the whole reading's verdict.
-    #[tokio::test]
-    async fn a_state_saved_under_bsv_rs_0_4_is_no_state_and_the_reading_starts_over() {
-        let (bytes, root) = chain(50);
-        let headers = Roots::of(&[(HEIGHT, root)]);
-        let store = MemStore::with(KEY, &bytes);
-        assert!(matches!(
-            pass(&store, &headers, usize::MAX).await,
-            AtRest::Pending(_)
-        ));
-        let saved = store.state(KEY).expect("a pause saves its state");
-        assert!(Rest::from_binary(&saved).is_some());
-        let at = saved
-            .windows(4)
-            .position(|w| w == b"BSC3")
-            .expect("the cursor's magic");
-        let mut old = saved.clone();
-        old[at..at + 4].copy_from_slice(b"BSC1");
-        assert_eq!(Rest::from_binary(&old), None);
-        store.states.borrow_mut().insert(state_key(KEY), old);
-        assert_eq!(
-            whole(&store, &headers).await,
-            AtRest::Done(inline(&bytes, &headers).await)
-        );
-        assert_eq!(store.state(KEY), None, "a verdict leaves no state");
-    }
-
-    /// bsv-rs 0.8.1 writes the cursor `BSC3` (the atomic walk's edges after
-    /// the transactions) and reads 0.5.0 to 0.8.0's `BSC2` as `BSC3` with no
-    /// edge, so a resumed walk reaches less: a valid chain paused after two
-    /// links comes back `UnrelatedTransaction` (shown here on the reader).
-    /// A door state saved by the relay on 0.7.0 holds a `BSC2` cursor, so it
-    /// is no state on 0.7.1: the next pass reads the object from its start
-    /// and comes to the whole reading's verdict, never that refusal.
-    #[tokio::test]
-    async fn a_state_saved_under_bsv_rs_0_7_is_no_state_and_the_reading_starts_over() {
-        let (bytes, root) = chain(5);
-        let headers = Roots::of(&[(HEIGHT, root)]);
-        // The BUMP and three links, between two elements.
-        let mut reader = StreamVerifier::new(bytes.as_slice(), AskedAfter, None);
-        for _ in 0..1 + 3 {
-            assert!(matches!(reader.step().unwrap(), Progress::Stepped));
+    /// The state is a hash, a hash and a count, and reads back as it was
+    /// written; any other length is no state.
+    #[test]
+    fn the_state_reads_back_and_is_two_hashes_and_a_count() {
+        let rest = Rest {
+            bundle: [0xaa; 32],
+            roots: [0xbb; 32],
+            roots_asked: 500,
+        };
+        let mut saved = rest.to_binary();
+        assert_eq!(saved.len(), 5 + 32 + 32 + 8);
+        for cut in 0..saved.len() {
+            assert_eq!(Rest::from_binary(&saved[..cut]), None, "cut at {cut}");
         }
-        let stored = reader.cursor().to_binary();
-        let tail = 8 + 1 + 3 * (32 + 1 + 32) + 1;
-        assert_eq!(stored[stored.len() - tail..][..8], 3u64.to_le_bytes());
-        let mut bsc2 = b"BSC2".to_vec();
-        bsc2.extend_from_slice(&stored[4..stored.len() - tail]);
-        bsc2.push(0);
-        let cursor = Cursor::from_binary(&bsc2).expect("0.8.1 reads BSC2");
-        let rest = &bytes[cursor.offset() as usize..];
-        assert!(matches!(
-            bsv_rs::transaction::beef_stream::resume(cursor, rest, AskedAfter).unwrap(),
-            Verdict::Invalid {
-                kind: Kind::UnrelatedTransaction,
-                ..
-            }
-        ));
-        // The same cursor in a door state of the scripts' reading.
-        let mut saved = STATE_MAGIC.to_vec();
-        saved.push(Phase::Scripts.byte());
-        saved.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        saved.extend_from_slice(&0u64.to_le_bytes());
-        saved.extend_from_slice(&2u32.to_le_bytes());
-        saved.extend_from_slice(b"v1");
-        let mut current = saved.clone();
-        current.extend_from_slice(&stored);
-        assert!(
-            Rest::from_binary(&current).is_some(),
-            "the layout is the door's"
-        );
-        saved.extend_from_slice(&bsc2);
-        assert_eq!(Rest::from_binary(&saved), None);
-        let store = MemStore::with(KEY, &bytes);
-        store.states.borrow_mut().insert(state_key(KEY), saved);
-        let verdict = inline(&bytes, &headers).await;
-        assert_eq!(verdict.word, PaymentVerdict::Verified { satoshis: FEE });
-        assert_eq!(whole(&store, &headers).await, AtRest::Done(verdict));
-        assert_eq!(store.state(KEY), None, "a verdict leaves no state");
+        assert_eq!(Rest::from_binary(&saved), Some(rest));
+        saved.push(0);
+        assert_eq!(Rest::from_binary(&saved), None, "a byte more");
     }
 
-    /// The state's magic is `RMBD3` since 0.8.11. A door state saved by the
-    /// relay from 0.4.4 to 0.8.10 carries `RMBD2` before the same layout, so
-    /// it is no state on 0.8.11: the next pass reads the object from its
-    /// start, saves its own state, and the reading comes to the whole
-    /// reading's verdict.
+    /// A state under any other magic is no state: the next request reads the
+    /// object as one no request has read, for its slices and from its first
+    /// byte, and what it saves is the door's own state. A state under the
+    /// door's magic and past the bundle's roots asks every root.
     #[tokio::test]
-    async fn a_state_saved_under_the_previous_magic_is_no_state_and_the_reading_starts_over() {
+    async fn a_state_under_another_magic_is_no_state() {
         let (bytes, root) = chain(30);
         let headers = Roots::of(&[(HEIGHT, root)]);
-        let store = MemStore::with(KEY, &bytes);
-        // Chunks smaller than an element, so every pass pauses an element on.
-        store.chunk.set(40);
-        // Pass by pass through the structure, and two elements into the
-        // scripts' reading.
-        let (mut phase, mut elements) = (Phase::Structure, 0);
-        while (phase, elements) != (Phase::Scripts, 2) {
-            let AtRest::Pending(paused) = pass(&store, &headers, usize::MAX).await else {
-                panic!("a pause");
+        let whole_read = inline(&bytes, &headers).await;
+        assert_eq!(whole_read.word, PaymentVerdict::Verified { satoshis: FEE });
+        for magic in [b"RMBD1", b"RMBD2", b"RMBD3", b"RMBD4"] {
+            // The door's own layout behind another magic.
+            let mut old = Rest::default().to_binary();
+            old[..5].copy_from_slice(magic);
+            assert_eq!(Rest::from_binary(&old), None);
+            let store = MemStore::with(KEY, &bytes);
+            store.chunk.set(40);
+            store.states.borrow_mut().insert(state_key(KEY), old);
+            let AtRest::Pending(first) = pass(&store, &headers, usize::MAX).await else {
+                panic!("a stop at the first request's slice");
             };
-            (phase, elements) = (paused.phase, paused.elements);
+            assert_eq!((first.phase, first.elements), (Phase::Structure, 1));
+            assert_eq!(*store.opened.borrow(), [0], "from its first byte");
+            let saved = store.state(KEY).expect("a stop saves the door's state");
+            assert_eq!(saved, Rest::default().to_binary());
+            assert!(saved.starts_with(b"RMBD5"));
+            assert_eq!(
+                pass(&store, &headers, usize::MAX).await,
+                AtRest::Done(whole_read.clone())
+            );
+            assert_eq!(store.state(KEY), None, "a verdict leaves no state");
         }
-        let saved = store.state(KEY).expect("a pause saves its state");
-        assert!(saved.starts_with(b"RMBD3"), "the door's magic");
-        let rest = Rest::from_binary(&saved).expect("the door's own state");
-        assert_eq!(rest.phase, Phase::Scripts);
-        // The same state under the previous magic: every byte after it is
-        // the one the door saved.
-        let mut old = saved.clone();
-        old[..STATE_MAGIC.len()].copy_from_slice(b"RMBD2");
-        assert_eq!(Rest::from_binary(&old), None);
-        store.states.borrow_mut().insert(state_key(KEY), old);
-        let opened = store.opened.borrow().len();
-        let AtRest::Pending(first) = pass(&store, &headers, usize::MAX).await else {
-            panic!("a pause");
+        let store = MemStore::with(KEY, &bytes);
+        let past = Rest {
+            bundle: bsv_rs::primitives::sha256(&bytes),
+            roots: roots_digest(&[(u64::from(HEIGHT), root)]),
+            roots_asked: 1,
         };
-        assert_eq!(
-            (first.phase, first.elements),
-            (Phase::Structure, 1),
-            "read from the start"
-        );
-        assert_eq!(store.opened.borrow()[opened], 0, "opened at its first byte");
-        // The pause saved the door's own state over the old one.
-        let saved = store.state(KEY).expect("a pause saves its state");
-        assert!(saved.starts_with(STATE_MAGIC));
-        let (verdict, _) = passes(&store, &headers, usize::MAX).await;
-        assert_eq!(verdict, inline(&bytes, &headers).await);
-        assert_eq!(verdict.word, PaymentVerdict::Verified { satoshis: FEE });
-        assert_eq!(store.state(KEY), None, "a verdict leaves no state");
+        store
+            .states
+            .borrow_mut()
+            .insert(state_key(KEY), past.to_binary());
+        let asked = headers.asked().len();
+        assert_eq!(whole(&store, &headers).await, AtRest::Done(whole_read));
+        assert_eq!(headers.asked()[asked..], [HEIGHT], "its one root is asked");
     }
 
     #[tokio::test]
@@ -2473,38 +2396,34 @@ pub(crate) mod tests {
         assert_eq!(*store.opened.borrow(), [0, bytes.len() as u64 - subject, 0]);
     }
 
+    /// A reading that stops short is over. The next request, under the same
+    /// slice, opens the object at its first byte and reads it whole.
     #[tokio::test]
-    async fn a_reading_resumed_at_every_element_comes_to_the_verdict_of_the_whole() {
+    async fn a_reading_that_stops_short_starts_again_from_the_first_byte() {
         let links = 120;
         let (bytes, root) = chain(links);
         let headers = Roots::of(&[(HEIGHT, root)]);
         let store = MemStore::with(KEY, &bytes);
-        // Chunks smaller than an element, so every pass fetches.
         store.chunk.set(40);
         let (verdict, pending) = passes(&store, &headers, usize::MAX).await;
+        assert_eq!(verdict, inline(&bytes, &headers).await);
         assert_eq!(verdict.word, PaymentVerdict::Verified { satoshis: FEE });
-        // One BUMP and the links: a pause after each element, in the
-        // structure and then in the scripts (0.4.4), and a last pass that
-        // reads the stream's end and the verdict.
-        for phase in [Phase::Structure, Phase::Scripts] {
-            let read: Vec<&Pending> = pending.iter().filter(|p| p.phase == phase).collect();
-            let elements: Vec<u64> = read.iter().map(|p| p.elements).collect();
-            assert_eq!(elements, (1..=links as u64 + 1).collect::<Vec<_>>());
-            assert!(read.windows(2).all(|w| w[0].offset < w[1].offset));
-        }
-        assert_eq!(pending.len(), 2 * (links + 1));
-        assert!(pending.iter().all(|p| p.size == bytes.len() as u64));
-        assert_eq!(
-            headers.asked(),
-            [HEIGHT],
-            "the root is asked once, at the end"
-        );
+        // The prefix and the version (40), the BUMP count, the BUMP (41).
+        let stopped = Pending {
+            phase: Phase::Structure,
+            elements: 1,
+            input: None,
+            offset: 40 + 1 + 41,
+            size: bytes.len() as u64,
+            roots_asked: 0,
+            roots: 0,
+        };
+        assert_eq!(pending, [stopped]);
+        // The reading that stopped; then the structure, the subject alone for
+        // its output, and the scripts.
+        let subject = (bytes.len() - raw_tx(&[0; 32], FEE, PAID).len()) as u64;
+        assert_eq!(*store.opened.borrow(), [0, 0, subject, 0]);
         assert_eq!(store.state(KEY), None);
-        // Each pass read on from its cursor; the start is read twice, once
-        // a reading (the structure, then the scripts).
-        let opened = store.opened.borrow();
-        assert_eq!(opened.iter().filter(|from| **from == 0).count(), 2);
-        assert_eq!(opened[0], 0);
     }
 
     #[tokio::test]
@@ -2534,23 +2453,21 @@ pub(crate) mod tests {
         many.chunk.set(40);
         let (in_many, pending) = passes(&many, &headers, usize::MAX).await;
         assert_eq!(in_many, in_one);
-        assert_eq!(pending.len(), 41, "the BUMP and the 40 links before it");
+        assert_eq!(pending.len(), 1, "one reading stops; the next is whole");
         assert_eq!(many.state(KEY), None, "a refusal leaves no state");
         assert!(headers.asked().is_empty());
     }
 
     #[tokio::test]
-    async fn a_state_of_another_upload_is_dropped_and_the_reading_starts_over() {
+    async fn an_object_replaced_after_a_stop_is_read_from_its_first_byte() {
         let (bytes, root) = chain(30);
         let headers = Roots::of(&[(HEIGHT, root)]);
         let store = MemStore::with(KEY, &bytes);
         store.chunk.set(40);
-        for _ in 0..10 {
-            assert!(matches!(
-                pass(&store, &headers, usize::MAX).await,
-                AtRest::Pending(_)
-            ));
-        }
+        assert!(matches!(
+            pass(&store, &headers, usize::MAX).await,
+            AtRest::Pending(_)
+        ));
         // The uploader puts other bytes at the key: a chain whose subject
         // pays one satoshi less.
         let mut other = bytes.clone();
@@ -2558,11 +2475,12 @@ pub(crate) mod tests {
         assert_eq!(other[amount_at], FEE as u8);
         other[amount_at] -= 1;
         store.put(KEY, &other, "v2");
-        let AtRest::Pending(first) = pass(&store, &headers, usize::MAX).await else {
-            panic!("a pause");
+        let opened = store.opened.borrow().len();
+        let AtRest::Done(verdict) = pass(&store, &headers, usize::MAX).await else {
+            panic!("a request that finds a stop reads the whole");
         };
-        assert_eq!(first.elements, 1, "read from the start");
-        let (verdict, _) = passes(&store, &headers, usize::MAX).await;
+        assert_eq!(store.opened.borrow()[opened..], [0], "from its first byte");
+        assert_eq!(store.state(KEY), None);
         // The subject's txid is no longer the prefix's.
         assert_eq!(
             verdict.named,
@@ -2643,14 +2561,11 @@ pub(crate) mod tests {
             PaymentVerdict::Verified { satoshis: FEE }
         );
         assert_eq!(headers.asked()[3..], [850_002, 850_003]);
-        // 0.8.12: and the Atomic prefix's subject, from the bundle's first
-        // bytes, as no reading ended in this request to name it.
-        assert_eq!(
-            store.opened.borrow().len(),
-            5,
-            "the bytes are not read again, only the prefix and the subject"
-        );
-        assert_eq!(store.opened.borrow()[3], 0, "the prefix, from the start");
+        // The retry reads the bytes whole again, and asks from that root on.
+        let opened = store.opened.borrow().clone();
+        assert_eq!(opened.len(), 6);
+        assert_eq!(opened[..3], opened[3..]);
+        assert_eq!((opened[3], opened[5]), (0, 0));
         assert_eq!(store.state(KEY), None);
 
         // A root the header does not carry is the word at once.
@@ -2667,6 +2582,769 @@ pub(crate) mod tests {
             )
         );
         assert_eq!(wrong.asked(), [850_001]);
+    }
+
+    // ---- every point a reading can stop at ----
+
+    /// What the door came to: its verdict, or its own refusal.
+    type Answer = Result<DoorVerdict, DoorError>;
+
+    /// A point a request stopped at: the reading, the elements read, the
+    /// input reached, the roots asked.
+    type Stop = (&'static str, u64, Option<u32>, u64);
+
+    /// `bytes` at rest, the same request sent until it is answered: a slice of
+    /// `millis` looks at the clock, of `inputs` inputs and of `lookups`
+    /// lookups. The answer and every stop before it. Each request opens the
+    /// object at its first byte.
+    async fn requests(
+        bytes: &[u8],
+        headers: &Roots,
+        terms: &Terms<'_>,
+        slices: (u64, u64, usize),
+        work_units: u64,
+    ) -> (Answer, Vec<Pending>) {
+        requests_over(&[bytes], headers, terms, slices, work_units).await
+    }
+
+    /// `requests` over objects that take each other's place at the key, all
+    /// under one etag: each request finds the next, and the last stays.
+    async fn requests_over(
+        objects: &[&[u8]],
+        headers: &Roots,
+        terms: &Terms<'_>,
+        (millis, inputs, lookups): (u64, u64, usize),
+        work_units: u64,
+    ) -> (Answer, Vec<Pending>) {
+        let store = MemStore::with(KEY, objects[0]);
+        // Smaller than any element, so a reading can stop after each.
+        store.chunk.set(16);
+        let ticks = Cell::new(0u64);
+        let clock = || {
+            ticks.set(ticks.get() + 1);
+            ticks.get()
+        };
+        let slices = Slices {
+            time: Slice {
+                clock: &clock,
+                millis,
+            },
+            lookups,
+            inputs,
+            weight: u64::MAX,
+            work_units,
+        };
+        let mut stops = Vec::new();
+        loop {
+            if let Some(bytes) = objects.get(stops.len()) {
+                store.put(KEY, bytes, "v1");
+            }
+            let opened = store.opened.borrow().len();
+            let answer = verify_at_rest(&store, KEY, terms, Some(headers), &slices).await;
+            assert_eq!(store.opened.borrow()[opened], 0, "from its first byte");
+            match answer {
+                Ok(AtRest::Pending(stop)) => stops.push(stop),
+                Ok(AtRest::Done(verdict)) => return (Ok(verdict), stops),
+                Ok(AtRest::NotFound) => panic!("the object is there"),
+                Err(refused) => return (Err(refused), stops),
+            }
+            assert!(stops.len() < 100, "the requests end: {stops:?}");
+        }
+    }
+
+    /// The answer of one whole read of `bytes`, inline and at rest, and every
+    /// point a request can stop at, by the clock, between two inputs and at
+    /// the roots: stopped at each, the door comes to that same answer, and no
+    /// second reading of the object stops.
+    async fn at_every_stop(
+        name: &str,
+        bytes: &[u8],
+        headers: &Roots,
+        terms: &Terms<'_>,
+        work_units: u64,
+    ) -> (Answer, BTreeSet<Stop>) {
+        let no_slice = (u64::MAX, u64::MAX, usize::MAX);
+        let (whole, stops) = requests(bytes, headers, terms, no_slice, work_units).await;
+        assert!(stops.is_empty(), "{name}: no slice, no stop: {stops:?}");
+        // The inline door's work budget is the build's.
+        if work_units == work_units_per_input() {
+            let tx = json!(bytes);
+            let carrier = Carrier::of(&tx).unwrap();
+            let inline = verify_inline(&carrier, terms, Some(headers)).await;
+            assert_eq!(inline, whole, "{name}: inline");
+        }
+        let mut points = BTreeSet::new();
+        for by_inputs in [false, true] {
+            for n in 1.. {
+                let slices = if by_inputs {
+                    (u64::MAX, n, usize::MAX)
+                } else {
+                    (n, u64::MAX, 1)
+                };
+                let (answer, stops) = requests(bytes, headers, terms, slices, work_units).await;
+                assert_eq!(answer, whole, "{name}: stopped at {stops:?}");
+                let readings = stops.iter().filter(|p| p.phase != Phase::Roots).count();
+                assert!(readings <= 1, "{name}: {stops:?}");
+                points.extend(
+                    stops
+                        .iter()
+                        .map(|p| (p.phase.name(), p.elements, p.input, p.roots_asked)),
+                );
+                // The slice outlasts the reading: no later point is left.
+                if readings == 0 {
+                    break;
+                }
+            }
+        }
+        (whole, points)
+    }
+
+    /// An unlocking script of no bytes: what an `OP_TRUE` output asks.
+    const NONE: &[u8] = &[];
+
+    /// A transaction of these inputs (txid, output, unlocking script,
+    /// sequence) and outputs.
+    fn tx_of(
+        inputs: &[(Hash32, u32, &[u8], u32)],
+        outputs: &[(u64, &[u8])],
+        lock_time: u32,
+    ) -> Vec<u8> {
+        let mut t = 1u32.to_le_bytes().to_vec();
+        varint(inputs.len() as u64, &mut t);
+        for (prev, vout, unlock, sequence) in inputs {
+            t.extend_from_slice(prev);
+            t.extend_from_slice(&vout.to_le_bytes());
+            varint(unlock.len() as u64, &mut t);
+            t.extend_from_slice(unlock);
+            t.extend_from_slice(&sequence.to_le_bytes());
+        }
+        varint(outputs.len() as u64, &mut t);
+        for (satoshis, script) in outputs {
+            t.extend_from_slice(&satoshis.to_le_bytes());
+            varint(script.len() as u64, &mut t);
+            t.extend_from_slice(script);
+        }
+        t.extend_from_slice(&lock_time.to_le_bytes());
+        t
+    }
+
+    /// An entry of a BEEF V2: its format byte, the BUMP it names, its bytes.
+    fn entry(bump: Option<u8>, raw: &[u8]) -> Vec<u8> {
+        let mut e = bump.map_or(vec![0], |place| vec![1, place]);
+        e.extend_from_slice(raw);
+        e
+    }
+
+    /// A bundle, what one whole read of it says, and how many points a
+    /// request for it can stop at.
+    struct Bundle {
+        bytes: Vec<u8>,
+        headers: Roots,
+        terms: Terms<'static>,
+        work_units: u64,
+        /// What the answer's `Debug` text names.
+        says: String,
+        stops: usize,
+    }
+
+    impl Bundle {
+        fn of(says: &str, bytes: Vec<u8>, bumps: &[(u32, Hash32)], stops: usize) -> Self {
+            Self {
+                bytes,
+                headers: Roots::of(bumps),
+                terms: terms(),
+                work_units: work_units_per_input(),
+                says: says.to_string(),
+                stops,
+            }
+        }
+    }
+
+    /// The elements of `late` before its own entries: the BUMP, a proven
+    /// transaction, four links and the fork.
+    const BEFORE: usize = 7;
+
+    /// A bundle whose late entries are `own`'s: a BUMP (and `more`), a proven
+    /// transaction, four links, a fork with an output any spender may take and
+    /// one locked by `lock`, then the entries `own` makes of the fork's txid,
+    /// then the payment, which spends the fork's first output.
+    fn late(
+        more: &[(u32, Hash32)],
+        lock: &[u8],
+        own: impl Fn(&Hash32) -> Vec<Vec<u8>>,
+    ) -> (Vec<u8>, Vec<(u32, Hash32)>) {
+        let oldest = raw_tx(&[0x11; 32], 1_000, SPENT);
+        let mut bumps = vec![(HEIGHT, txid(&oldest))];
+        bumps.extend_from_slice(more);
+        let mut prev = txid(&oldest);
+        let mut entries = vec![entry(Some(0), &oldest)];
+        for _ in 0..4 {
+            let link = raw_tx(&prev, 1_000, SPENT);
+            prev = txid(&link);
+            entries.push(entry(None, &link));
+        }
+        let fork = tx_of(
+            &[(prev, 0, NONE, u32::MAX)],
+            &[(500, SPENT), (500, lock)],
+            0,
+        );
+        entries.push(entry(None, &fork));
+        entries.extend(own(&txid(&fork)));
+        entries.push(entry(None, &raw_tx(&txid(&fork), FEE, PAID)));
+        let mut bytes = beef(&bumps, &[], None);
+        assert_eq!(bytes.pop(), Some(0), "the count of no transaction");
+        varint(entries.len() as u64, &mut bytes);
+        bytes.extend(entries.concat());
+        (bytes, bumps)
+    }
+
+    /// `bytes` behind the Atomic prefix naming `subject`.
+    fn atomic(subject: &Hash32, bytes: &[u8]) -> Vec<u8> {
+        let mut b = 0x0101_0101u32.to_le_bytes().to_vec();
+        b.extend_from_slice(subject);
+        b.extend_from_slice(bytes);
+        b
+    }
+
+    /// The bundles: valid ones, one for each kind of invalid bytes a reading
+    /// of the door's can name, one for each spend it refuses or declines (it
+    /// gives the reader no tip, so the two refusals judged against one,
+    /// `NonFinal` and `PrematureCoinbase`, are the declines `Finality` and
+    /// `CoinbaseMaturity`), and one for each word on the output and the roots.
+    fn bundles() -> Vec<Bundle> {
+        let mut all = Vec::new();
+        let max = u32::MAX;
+
+        // Valid: a chain; a mined payment; three roots; a payment of six
+        // inputs (its scripts stop between two of them, never at its end).
+        let verified = "Verified { satoshis: 100 }";
+        let (chain_bytes, oldest) = chain(12);
+        let chain_bumps = [(HEIGHT, oldest)];
+        all.push(Bundle::of(
+            verified,
+            chain_bytes.clone(),
+            &chain_bumps,
+            2 * 13,
+        ));
+        let (bytes, mined) = chain(1);
+        all.push(Bundle::of(verified, bytes, &[(HEIGHT, mined)], 2 * 2));
+        let parents: Vec<Vec<u8>> = (1..=3u8).map(|i| raw_tx(&[i; 32], 1_000, SPENT)).collect();
+        let bumps: Vec<(u32, Hash32)> = (HEIGHT..).zip(parents.iter().map(|p| txid(p))).collect();
+        let mut txs: Vec<(Option<u8>, Vec<u8>)> = (0..).map(Some).zip(parents).collect();
+        txs.push((None, raw_tx(&bumps[0].1, FEE, PAID)));
+        let bytes = beef(&bumps, &txs, None);
+        all.push(Bundle::of(verified, bytes, &bumps, 2 * 7 + 2));
+        let parent = tx_of(&[([0x11; 32], 0, NONE, max)], &[(50, SPENT); 6], 0);
+        let id = txid(&parent);
+        let inputs: Vec<(Hash32, u32, &[u8], u32)> =
+            (0..6).map(|vout| (id, vout, NONE, max)).collect();
+        let subject = tx_of(&inputs, &[(FEE, PAID)], 0);
+        let bytes = beef(&[(HEIGHT, id)], &[(Some(0), parent), (None, subject)], None);
+        all.push(Bundle::of(verified, bytes, &[(HEIGHT, id)], 3 + 2 + 5));
+
+        // A late entry between the fork and the payment: sound, then each
+        // that is invalid bytes.
+        let spend = |fork: &Hash32| tx_of(&[(*fork, 1, NONE, max)], &[(500, SPENT)], 0);
+        let (sound, sound_bumps) = late(&[], SPENT, |f| vec![entry(None, &spend(f))]);
+        let elements = BEFORE + 2;
+        all.push(Bundle::of(
+            verified,
+            sound.clone(),
+            &sound_bumps,
+            2 * elements,
+        ));
+        let kind = |kind: Kind| format!("kind: {kind:?}");
+        type Own<'a> = &'a dyn Fn(&Hash32) -> Vec<u8>;
+        let null = [0u8; 32];
+        let invalid: [(Kind, Own<'_>); 11] = [
+            (Kind::BadFlag, &|_| vec![7]),
+            (Kind::BumpIndexNamesNoBump, &|f| entry(Some(9), &spend(f))),
+            (Kind::TxidNotInBump, &|f| entry(Some(0), &spend(f))),
+            (Kind::InputNamesNoElement, &|_| {
+                entry(None, &spend(&[0x77; 32]))
+            }),
+            (Kind::StubNotProven, &|_| {
+                [vec![2u8], vec![0x66; 32]].concat()
+            }),
+            (Kind::NoInputs, &|_| {
+                entry(None, &tx_of(&[], &[(1, SPENT)], 0))
+            }),
+            (Kind::NoOutputs, &|f| {
+                entry(None, &tx_of(&[(*f, 1, NONE, max)], &[], 0))
+            }),
+            (Kind::UnprovenCoinbase, &|_| {
+                entry(
+                    None,
+                    &tx_of(&[(null, max, &[0x51; 4][..], max)], &[(1, SPENT)], 0),
+                )
+            }),
+            (Kind::NullOutpoint, &|f| {
+                let inputs: [(Hash32, u32, &[u8], u32); 2] =
+                    [(*f, 1, NONE, max), (null, max, NONE, max)];
+                entry(None, &tx_of(&inputs, &[(1, SPENT)], 0))
+            }),
+            (Kind::DuplicateInput, &|f| {
+                entry(None, &tx_of(&[(*f, 1, NONE, max); 2], &[(1, SPENT)], 0))
+            }),
+            (Kind::ValueOutOfRange, &|f| {
+                let over = 2_100_000_000_000_001;
+                entry(None, &tx_of(&[(*f, 1, NONE, max)], &[(over, SPENT)], 0))
+            }),
+        ];
+        for (named, own) in invalid {
+            let (bytes, bumps) = late(&[], SPENT, |f| vec![own(f)]);
+            all.push(Bundle::of(&kind(named), bytes, &bumps, BEFORE));
+        }
+        // An input count of one written in three bytes.
+        let (bytes, bumps) = late(&[], SPENT, |_| vec![vec![0, 1, 0, 0, 0, 0xfd, 1, 0]]);
+        all.push(Bundle::of(&kind(Kind::BadVarint), bytes, &bumps, BEFORE));
+
+        // The frame: its first word, its end, its prefix.
+        let raw = raw_tx(&[9; 32], FEE, PAID);
+        all.push(Bundle::of(&kind(Kind::BadVersion), raw, &[], 0));
+        let cut = sound[..sound.len() - 1].to_vec();
+        all.push(Bundle::of(
+            &kind(Kind::Truncated),
+            cut,
+            &sound_bumps,
+            elements - 1,
+        ));
+        let longer = [&sound[..], &[0]].concat();
+        all.push(Bundle::of(
+            &kind(Kind::TrailingBytes),
+            longer,
+            &sound_bumps,
+            elements,
+        ));
+        let paid = txid(&sound[sound.len() - raw_tx(&null, FEE, PAID).len()..]);
+        for (named, subject) in [
+            (Kind::SubjectMissing, [9; 32]),
+            (Kind::UnrelatedTransaction, paid),
+        ] {
+            let bytes = atomic(&subject, &sound);
+            all.push(Bundle::of(&kind(named), bytes, &sound_bumps, elements));
+        }
+
+        // The last BUMP of six: its height's varint, then its levels.
+        let leaf = |offset: u8, id: u8| [&[offset, 2][..], &[id; 32]].concat();
+        let low = [&[0xfeu8][..], &(HEIGHT + 5).to_le_bytes()].concat();
+        let beyond = [&[0xffu8][..], &(1u64 << 32).to_le_bytes()].concat();
+        for (says, height, levels, stops) in [
+            (kind(Kind::TreeHeightOver64), &low, vec![65], 5),
+            (kind(Kind::TreeHeightZero), &low, vec![0], 5),
+            (
+                kind(Kind::OffsetOutsideTree),
+                &low,
+                [vec![1, 1], leaf(2, 0xaa)].concat(),
+                5,
+            ),
+            (kind(Kind::NoTxidAtLevelZero), &low, vec![1, 1, 0, 1], 5),
+            (
+                kind(Kind::MissingSibling),
+                &low,
+                [vec![1, 1], leaf(1, 0xaa)].concat(),
+                5,
+            ),
+            (
+                kind(Kind::MismatchedNode),
+                &low,
+                [vec![1, 3], leaf(0, 0xaa), leaf(1, 0xbb), leaf(0, 0xcc)].concat(),
+                5,
+            ),
+            // Sound bytes at a height no header can carry.
+            (
+                "claims the block height 4294967296".to_string(),
+                &beyond,
+                [vec![1, 1], leaf(0, 0xaa)].concat(),
+                2 * 8,
+            ),
+        ] {
+            let mined = raw_tx(&[0x11; 32], 1_000, SPENT);
+            let mut bumps = vec![(HEIGHT, txid(&mined))];
+            bumps.extend((1..5u8).map(|i| (HEIGHT + u32::from(i), [i; 32])));
+            let mut bytes = beef(&bumps, &[], None);
+            assert_eq!((bytes[4], bytes.pop()), (5, Some(0)));
+            bytes[4] = 6;
+            bytes.extend_from_slice(height);
+            bytes.extend(levels);
+            bytes.push(2);
+            bytes.extend(entry(Some(0), &mined));
+            bytes.extend(entry(None, &raw_tx(&txid(&mined), FEE, PAID)));
+            all.push(Bundle::of(&says, bytes, &bumps, stops));
+        }
+
+        // Sound bytes, and a late spend refused or declined: the structure
+        // read whole, then the scripts to that spend.
+        let spending = |outputs: &[(u64, &[u8])], sequence: u32, lock_time: u32| {
+            let outputs: Vec<(u64, Vec<u8>)> =
+                outputs.iter().map(|(n, s)| (*n, s.to_vec())).collect();
+            move |f: &Hash32| {
+                let outputs: Vec<(u64, &[u8])> =
+                    outputs.iter().map(|(n, s)| (*n, &s[..])).collect();
+                vec![entry(
+                    None,
+                    &tx_of(&[(*f, 1, NONE, sequence)], &outputs, lock_time),
+                )]
+            }
+        };
+        let refused = elements + BEFORE;
+        let plain = || spending(&[(500, SPENT)], max, 0);
+        let (bytes, bumps) = late(&[], &[0x00], plain());
+        all.push(Bundle::of("why: Script(", bytes, &bumps, refused));
+        let (bytes, bumps) = late(&[], SPENT, spending(&[(501, SPENT)], max, 0));
+        all.push(Bundle::of("why: CreatesValue", bytes, &bumps, refused));
+        let p2sh = [&[0xa9u8, 0x14][..], &[5; 20], &[0x87]].concat();
+        let (bytes, bumps) = late(&[], SPENT, spending(&[(500, &p2sh[..])], max, 0));
+        all.push(Bundle::of("why: P2shOutput", bytes, &bumps, refused));
+        let (bytes, bumps) = late(&[], SPENT, spending(&[(500, SPENT)], 0, 5));
+        all.push(Bundle::of("check: Finality", bytes, &bumps, refused));
+        let (bytes, bumps) = late(&[], SPENT, |f| {
+            vec![entry(
+                None,
+                &tx_of(&[(*f, 5, NONE, max)], &[(500, SPENT)], 0),
+            )]
+        });
+        all.push(Bundle::of(
+            "why: OutputNotAvailable",
+            bytes,
+            &bumps,
+            refused,
+        ));
+        // Two elements of 600,000 bytes on the stack at once.
+        let wide = [0x00, 3, 0xc0, 0x27, 0x09, 0x80, 0x76, 0x6d, 0x51];
+        let (bytes, bumps) = late(&[], &wide, plain());
+        all.push(Bundle::of("why: Resource(", bytes, &bumps, refused));
+        // Twenty steps under a budget of ten.
+        let long = [&[0x51u8][..], &[0x61; 20]].concat();
+        let (bytes, bumps) = late(&[], &long, plain());
+        all.push(Bundle {
+            work_units: 10,
+            ..Bundle::of("resource: Work", bytes, &bumps, refused)
+        });
+        // Two late entries behind a second BUMP: a txid-only entry and its
+        // spend; a mined coinbase and its spend.
+        let stub = [0x44; 32];
+        let (bytes, bumps) = late(&[(HEIGHT + 1, stub)], SPENT, |_| {
+            vec![
+                [&[2u8][..], &stub].concat(),
+                entry(None, &tx_of(&[(stub, 0, NONE, max)], &[(1, SPENT)], 0)),
+            ]
+        });
+        let two = (elements + 2) + (BEFORE + 2);
+        all.push(Bundle::of("why: ParentIsTxidOnly", bytes, &bumps, two));
+        let coinbase = tx_of(&[(null, max, &[0x51; 4][..], max)], &[(500, SPENT)], 0);
+        let (bytes, bumps) = late(&[(HEIGHT + 1, txid(&coinbase))], SPENT, |_| {
+            let id = txid(&coinbase);
+            vec![
+                entry(Some(1), &coinbase),
+                entry(None, &tx_of(&[(id, 0, NONE, max)], &[(1, SPENT)], 0)),
+            ]
+        });
+        all.push(Bundle::of("check: CoinbaseMaturity", bytes, &bumps, two));
+        // Two mined outputs of all the money there is, and the spend of both.
+        let all_money = 2_100_000_000_000_000;
+        let rich = [[0x21u8; 32], [0x22; 32]].map(|prev| raw_tx(&prev, all_money, SPENT));
+        let ids = [txid(&rich[0]), txid(&rich[1])];
+        let more = [(HEIGHT + 1, ids[0]), (HEIGHT + 2, ids[1])];
+        let (bytes, bumps) = late(&more, SPENT, |_| {
+            let inputs = ids.map(|id| (id, 0, NONE, max));
+            vec![
+                entry(Some(1), &rich[0]),
+                entry(Some(2), &rich[1]),
+                entry(None, &tx_of(&inputs, &[(1, SPENT)], 0)),
+            ]
+        });
+        let three = (elements + 4) + (BEFORE + 4);
+        all.push(Bundle::of(
+            "why: InputValueOutOfRange",
+            bytes,
+            &bumps,
+            three,
+        ));
+
+        // The output's words, after the structure and before a script.
+        let word = |says: &str, terms: Terms<'static>| Bundle {
+            terms,
+            ..Bundle::of(says, chain_bytes.clone(), &chain_bumps, 13)
+        };
+        all.push(word(
+            "Underpaid",
+            Terms {
+                required_satoshis: FEE + 1,
+                ..terms()
+            },
+        ));
+        all.push(word(
+            "WrongScript",
+            Terms {
+                expected_script: &[0x52; 25],
+                ..terms()
+            },
+        ));
+        all.push(word(
+            "OutputMissing",
+            Terms {
+                output_index: 1,
+                ..terms()
+            },
+        ));
+        all.push(Bundle::of("NoTransaction", beef(&[], &[], None), &[], 0));
+        let paid = raw_tx(&[0x11; 32], FEE, PAID);
+        let subject = raw_tx(&txid(&paid), 1, SPENT);
+        let bumps = [(HEIGHT, txid(&paid)), (HEIGHT + 1, txid(&subject))];
+        let named = Some(txid(&subject));
+        let bytes = beef(&bumps, &[(Some(1), subject), (Some(0), paid)], named);
+        all.push(Bundle::of("SubjectNotLast", bytes, &bumps, 4));
+
+        // The roots' words, after both readings.
+        let other = [(HEIGHT, [7; 32])];
+        all.push(Bundle::of(
+            "RootMismatch",
+            chain_bytes.clone(),
+            &other,
+            2 * 13,
+        ));
+        all.push(Bundle::of("HeaderLookupFailed", chain_bytes, &[], 2 * 13));
+        all
+    }
+
+    /// For every bundle, the door's answer is the answer one whole read of it
+    /// gives, whatever point the first request stopped at.
+    #[tokio::test]
+    async fn every_bundle_stopped_at_every_point_has_the_answer_of_one_whole_read() {
+        let bundles = bundles();
+        // Each kind of invalid bytes but one: the reading asks no root, so it
+        // names none (`AskedAfter`); the roots are asked after it.
+        for kind in Kind::ALL {
+            let says = format!("kind: {kind:?}");
+            assert_eq!(
+                bundles.iter().any(|b| b.says == says),
+                kind != Kind::RootNotCarried,
+                "{says}"
+            );
+        }
+        let mut faults = Vec::new();
+        for b in &bundles {
+            let (whole, stops) =
+                at_every_stop(&b.says, &b.bytes, &b.headers, &b.terms, b.work_units).await;
+            let said = format!("{whole:?}");
+            if !said.contains(&b.says) || stops.len() != b.stops {
+                faults.push(format!(
+                    "{}: {said}; {} stops, not {}: {stops:?}",
+                    b.says,
+                    stops.len(),
+                    b.stops
+                ));
+            }
+        }
+        assert!(faults.is_empty(), "{}", faults.join("\n"));
+    }
+
+    /// Three mined parents at `heights` and a payment of `satoshis` spending
+    /// the first: one length whatever the heights and the amount.
+    fn three_roots(heights: [u32; 3], satoshis: u64) -> (Vec<u8>, [Hash32; 3]) {
+        let parents = [1u8, 2, 3].map(|i| raw_tx(&[i; 32], 1_000, SPENT));
+        let ids = [0, 1, 2].map(|i| txid(&parents[i]));
+        let bumps = [0, 1, 2].map(|i| (heights[i], ids[i]));
+        let mut txs: Vec<(Option<u8>, Vec<u8>)> = (0..).map(Some).zip(parents).collect();
+        txs.push((None, raw_tx(&ids[0], satoshis, PAID)));
+        (beef(&bumps, &txs, None), ids)
+    }
+
+    /// Two bundles of one size, one after the other at one key under one etag.
+    /// The count saved over the first serves the first: the second's roots are
+    /// each asked, from its first, and its answer is one whole read's.
+    #[tokio::test]
+    async fn a_saved_count_serves_the_bundle_it_was_counted_over_and_no_other() {
+        let h = HEIGHT;
+        let (first, ids) = three_roots([h, h + 1, h + 2], FEE);
+        let (carried, _) = three_roots([h - 3, h - 2, h - 1], FEE);
+        let (not_carried, _) = three_roots([h - 4, h + 1, h + 2], FEE);
+        let mut known: Vec<(u32, Hash32)> =
+            (h - 3..).zip(ids.into_iter().cycle()).take(6).collect();
+        known.push((h - 4, [7; 32]));
+        let headers = Roots::of(&known);
+        // The last root's lookup cannot answer: the other way a count is kept.
+        let mut short = known.clone();
+        short.retain(|(height, _)| *height != h + 2);
+        let short = Roots::of(&short);
+
+        for (second, asks) in [
+            (&carried, vec![h - 3, h - 2, h - 1]),
+            (&not_carried, vec![h - 4]),
+        ] {
+            assert_eq!(first.len(), second.len());
+            let one = AtRest::Done(inline(second, &headers).await);
+            for lookup_fails in [false, true] {
+                let store = MemStore::with(KEY, &first);
+                let stamp = store.stamp(KEY).await.unwrap();
+                if lookup_fails {
+                    assert!(matches!(
+                        word(whole(&store, &short).await),
+                        PaymentVerdict::Unverifiable(UnverifiableReason::HeaderLookupFailed { .. })
+                    ));
+                } else {
+                    // The reading's stop, then two lookups.
+                    store.chunk.set(40);
+                    for _ in 0..2 {
+                        let answer = pass(&store, &headers, 2).await;
+                        assert!(matches!(answer, AtRest::Pending(_)), "{answer:?}");
+                    }
+                }
+                let saved = Rest::from_binary(&store.state(KEY).unwrap()).unwrap();
+                assert_eq!(saved.roots_asked, 2);
+                store.put(KEY, second, "v1");
+                assert_eq!(store.stamp(KEY).await.unwrap(), stamp, "one stamp");
+                let asked = headers.asked().len();
+                assert_eq!(whole(&store, &headers).await, one);
+                assert_eq!(headers.asked()[asked..], asks);
+                assert_eq!(store.state(KEY), None);
+            }
+        }
+        assert_eq!(
+            inline(&carried, &headers).await.word,
+            PaymentVerdict::Verified { satoshis: FEE }
+        );
+
+        // The same bytes under another etag are the bundle it was counted over.
+        let store = MemStore::with(KEY, &first);
+        whole(&store, &short).await;
+        store.put(KEY, &first, "v2");
+        let asked = headers.asked().len();
+        assert_eq!(
+            word(whole(&store, &headers).await),
+            PaymentVerdict::Verified { satoshis: FEE }
+        );
+        assert_eq!(headers.asked()[asked..], [h + 2]);
+    }
+
+    /// A count is held to the roots it covers as well as to the bytes.
+    #[tokio::test]
+    async fn a_saved_count_is_held_to_its_bytes_and_to_its_roots() {
+        let (bytes, ids) = three_roots([HEIGHT, HEIGHT + 1, HEIGHT + 2], FEE);
+        let roots: Vec<(u64, Hash32)> = (u64::from(HEIGHT)..).zip(ids).collect();
+        let good = Rest {
+            bundle: bsv_rs::primitives::sha256(&bytes),
+            roots: roots_digest(&roots[..2]),
+            roots_asked: 2,
+        };
+        let other_bytes = Rest {
+            bundle: [0; 32],
+            ..good.clone()
+        };
+        let other_roots = Rest {
+            roots: roots_digest(&roots[1..]),
+            ..good.clone()
+        };
+        let other_count = Rest {
+            roots_asked: 1,
+            ..good.clone()
+        };
+        let headers = Roots::of(&(HEIGHT..).zip(ids).collect::<Vec<_>>());
+        for (state, asks) in [
+            (good, 1),
+            (other_bytes, 3),
+            (other_roots, 3),
+            (other_count, 3),
+        ] {
+            let store = MemStore::with(KEY, &bytes);
+            store
+                .states
+                .borrow_mut()
+                .insert(state_key(KEY), state.to_binary());
+            let asked = headers.asked().len();
+            assert_eq!(
+                word(whole(&store, &headers).await),
+                PaymentVerdict::Verified { satoshis: FEE }
+            );
+            assert_eq!(headers.asked().len() - asked, asks, "{state:?}");
+        }
+    }
+
+    /// One request's readings are of one bundle: other bytes at the key by the
+    /// second of them, under the same etag, are the source's error, no root is
+    /// asked, and the same request again judges the bytes that are there.
+    #[tokio::test]
+    async fn the_readings_of_one_request_are_of_one_bundle() {
+        let h = HEIGHT;
+        let (first, ids) = three_roots([h, h + 1, h + 2], FEE);
+        let (second, _) = three_roots([h, h + 1, h + 2], FEE - 1);
+        let headers = Roots::of(&(h..).zip(ids).collect::<Vec<_>>());
+        let store = MemStore::with(KEY, &first);
+        // The structure, the subject, then the scripts.
+        *store.then.borrow_mut() = Some((2, second.clone()));
+        let clock = || 0u64;
+        let slices = Slices {
+            time: Slice {
+                clock: &clock,
+                millis: u64::MAX,
+            },
+            lookups: usize::MAX,
+            inputs: u64::MAX,
+            weight: u64::MAX,
+            work_units: work_units_per_input(),
+        };
+        let answer = verify_at_rest(&store, KEY, &terms(), Some(&headers), &slices).await;
+        assert!(matches!(answer, Err(DoorError::Source(_))), "{answer:?}");
+        assert!(headers.asked().is_empty());
+        assert_eq!(
+            whole(&store, &headers).await,
+            AtRest::Done(inline(&second, &headers).await)
+        );
+    }
+
+    /// The object replaced between two requests, at every point the first can
+    /// have stopped at: the answer is one whole read's of the bytes that took
+    /// its place, and every root that read asks is asked after it did.
+    #[tokio::test]
+    async fn an_object_replaced_at_every_stop_has_the_answer_of_its_own_whole_read() {
+        let h = HEIGHT;
+        let (first, ids) = three_roots([h, h + 1, h + 2], FEE);
+        let mut known: Vec<(u32, Hash32)> =
+            (h - 3..).zip(ids.into_iter().cycle()).take(6).collect();
+        known.push((h - 4, [7; 32]));
+        let headers = Roots::of(&known);
+        let mut points = BTreeSet::new();
+        for (says, heights, satoshis) in [
+            ("Verified", [h - 3, h - 2, h - 1], FEE),
+            ("RootMismatch", [h - 4, h + 1, h + 2], FEE),
+            ("RootMismatch", [h, h + 1, h - 4], FEE),
+            ("Underpaid", [h, h + 1, h + 2], FEE - 1),
+        ] {
+            let (second, _) = three_roots(heights, satoshis);
+            assert_eq!(first.len(), second.len());
+            let before = headers.asked().len();
+            let AtRest::Done(alone) = whole(&MemStore::with(KEY, &second), &headers).await else {
+                panic!("a verdict");
+            };
+            let asks = headers.asked()[before..].to_vec();
+            assert_eq!(alone, inline(&second, &headers).await);
+            let one: Answer = Ok(alone);
+            assert!(format!("{one:?}").contains(says), "{one:?}");
+            let units = work_units_per_input();
+            for millis in 1.. {
+                let slices = (millis, u64::MAX, 1);
+                let (_, stops) = requests(&first, &headers, &terms(), slices, units).await;
+                for (i, at) in stops.iter().enumerate() {
+                    points.insert((at.phase.name(), at.elements, at.roots_asked));
+                    let mut objects = vec![&first[..]; i + 1];
+                    objects.push(&second);
+                    let before = headers.asked().len();
+                    let (answer, _) =
+                        requests_over(&objects, &headers, &terms(), slices, units).await;
+                    assert_eq!(answer, one, "replaced after {at:?}");
+                    // The first's roots carried so far, then the second's.
+                    let asked = headers.asked()[before + at.roots_asked as usize..].to_vec();
+                    assert_eq!(asked, asks, "replaced after {at:?}");
+                }
+                // The slice outlasts the reading: no later point is left.
+                if stops.iter().all(|at| at.phase == Phase::Roots) {
+                    break;
+                }
+            }
+        }
+        // Each reading after each of its seven elements, and two at the roots.
+        assert_eq!(points.len(), 2 * 7 + 2, "{points:?}");
     }
 
     #[tokio::test]
@@ -2705,8 +3383,8 @@ pub(crate) mod tests {
         assert!(!crate::beef_upload::key_is_owned_by(&identity, &state));
     }
 
-    /// The slice by the clock: a reading pauses at the element in hand once
-    /// the time is spent, and not before.
+    /// The slice by the clock: a reading stops at the element in hand once the
+    /// time is spent, and not before; and the next has no slice.
     #[tokio::test]
     async fn the_slice_is_time_read_when_a_chunk_is_fetched() {
         let (bytes, root) = chain(100);
@@ -2728,13 +3406,13 @@ pub(crate) mod tests {
             weight: u64::MAX,
             work_units: crate::beef_door::work_units_per_input(),
         };
-        let mut pauses = 0;
+        let mut stops = Vec::new();
         loop {
             match verify_at_rest(&store, KEY, &terms(), Some(&headers), &slices)
                 .await
                 .unwrap()
             {
-                AtRest::Pending(_) => pauses += 1,
+                AtRest::Pending(stopped) => stops.push(stopped.offset),
                 AtRest::Done(verdict) => {
                     assert_eq!(verdict.word, PaymentVerdict::Verified { satoshis: FEE });
                     break;
@@ -2742,9 +3420,10 @@ pub(crate) mod tests {
                 AtRest::NotFound => panic!("the object is there"),
             }
         }
-        // About 6,200 bytes read twice (the structure, then the scripts) in
-        // 40-byte chunks, 50 fetches a slice.
-        assert!((4..=10).contains(&pauses), "{pauses} pauses");
+        // About 6,200 bytes in 40-byte chunks: the 50th fetch spends the
+        // slice, 2,000 bytes in, and the element in hand is finished.
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert!((1_961..=2_062).contains(&stops[0]), "{stops:?}");
     }
 
     /// bsv-rs 0.5.0 added `Verdict::Unverifiable` (a mining check with no
@@ -2783,7 +3462,7 @@ pub(crate) mod tests {
     // path: it hands no proof on with it (`proof_handed`). The bundles below
     // put a 64-byte transaction at each place a payment can hold one, and
     // hold the door's verdict to the library's own `verify_stream` over the
-    // same bytes, at every point the door can pause and resume. The parent
+    // same bytes, at every point a reading of the door's can stop. The parent
     // and the 64-byte child are the library's published witness's (bsv-rs
     // 0.8.15 `tests/proof_sixty_four_byte_leaf_unproven_witness.rs`,
     // `PARENT_TX` and `child_spending`); the rest are this suite's builders, with its own
@@ -2794,8 +3473,6 @@ pub(crate) mod tests {
         use bsv_rs::transaction::{
             verify_stream, Beef, BeefTx, MerklePath, MerklePathLeaf, MockChainTracker, Transaction,
         };
-        use std::fmt::Write as _;
-        use std::panic::{catch_unwind, AssertUnwindSafe};
 
         // ---- the builders ----
 
@@ -2922,46 +3599,6 @@ pub(crate) mod tests {
             beef.txs.push(BeefTx::from_tx(parent, Some(0)));
             beef.txs.push(BeefTx::from_tx(f, Some(1)));
             (beef, f_txid, (700_000, proot), (f_height, froot))
-        }
-
-        /// The library's own reading of a bundle, paused after each element,
-        /// its cursor saved and read back and resumed: every point answers
-        /// the whole reading's verdict.
-        fn paused_resume_equals_whole(bytes: Vec<u8>, tracker: &MockChainTracker, label: &str) {
-            let whole = verify_stream(&bytes[..], tracker, None).expect("a slice reads");
-            let mut n = 0usize;
-            let mut reader = StreamVerifier::new(&bytes[..], tracker, None);
-            while let Progress::Stepped = reader.step().expect("steps") {
-                n += 1;
-            }
-            for k in 0..=n {
-                let mut reader = StreamVerifier::new(&bytes[..], tracker, None);
-                let mut early: Option<Verdict> = None;
-                for _ in 0..k {
-                    if let Progress::Verdict(v) = reader.step().expect("steps") {
-                        early = Some(v);
-                        break;
-                    }
-                }
-                if let Some(v) = early {
-                    assert_eq!(v, whole, "{label}: the frame ended before k={k}");
-                    continue;
-                }
-                let cursor = reader.cursor();
-                let stored = cursor.to_binary();
-                let restored = Cursor::from_binary(&stored).expect("the cursor reads back");
-                assert_eq!(restored, cursor, "{label}: cursor round trip at k={k}");
-                assert_eq!(
-                    restored.to_binary(),
-                    stored,
-                    "{label}: byte round trip at k={k}"
-                );
-                let rest = &bytes[restored.offset() as usize..];
-                let resumed = StreamVerifier::resume(restored, rest, tracker)
-                    .run()
-                    .expect("resume");
-                assert_eq!(resumed, whole, "{label}: resumed verdict at k={k}");
-            }
         }
 
         /// A 64-byte entry as an ancestor: the parent (proven) is spent by F
@@ -3204,114 +3841,26 @@ pub(crate) mod tests {
             s.chars().take(110).collect()
         }
 
-        fn said(v: &DoorVerdict) -> String {
-            short(format!("{:?}", v.word))
-        }
-
-        async fn door_pass(
-            store: &MemStore,
-            headers: &Roots,
-            terms: &Terms<'_>,
-            millis: u64,
-            inputs: u64,
-            lookups: usize,
-        ) -> Result<AtRest, String> {
-            let clock = || 0u64;
-            verify_at_rest(
-                store,
-                KEY,
-                terms,
-                Some(headers),
-                &Slices {
-                    time: Slice {
-                        clock: &clock,
-                        millis,
-                    },
-                    lookups,
-                    inputs,
-                    weight: u64::MAX,
-                    work_units: work_units_per_input(),
-                },
-            )
-            .await
-            .map_err(|e| format!("{e:?}"))
-        }
-
-        async fn done(answer: Result<AtRest, String>) -> Result<DoorVerdict, String> {
-            match answer? {
-                AtRest::Done(v) => Ok(v),
-                other => Err(format!("no verdict: {other:?}")),
-            }
-        }
-
-        /// The door's own pauses to its verdict: every state it saved, with
-        /// the pending answer that named it.
-        async fn walk(
-            bytes: &[u8],
-            headers: &Roots,
-            terms: &Terms<'_>,
-            millis: u64,
-            inputs: u64,
-        ) -> Result<(DoorVerdict, Vec<(Pending, Vec<u8>)>), String> {
-            let store = MemStore::with(KEY, bytes);
-            store.chunk.set(40);
-            let mut states = Vec::new();
-            loop {
-                match door_pass(&store, headers, terms, millis, inputs, 1).await? {
-                    AtRest::Pending(p) => {
-                        let state = store.state(KEY).ok_or("a pause saved no state")?;
-                        states.push((p, state));
-                    }
-                    AtRest::Done(v) => return Ok((v, states)),
-                    AtRest::NotFound => return Err("not found".into()),
-                }
-                if states.len() > 10_000 {
-                    return Err("the passes did not end".into());
-                }
-            }
-        }
-
-        /// One state read back through `Rest` and resumed to its end in one
-        /// pass with all the time and lookups.
-        async fn resumed(
-            bytes: &[u8],
-            headers: &Roots,
-            terms: &Terms<'_>,
-            state: &[u8],
-        ) -> Result<DoorVerdict, String> {
-            let rest = Rest::from_binary(state).ok_or("the state does not read back")?;
-            if rest.to_binary() != state {
-                return Err("the state's round trip differs".into());
-            }
-            let store = MemStore::with(KEY, bytes);
-            store.chunk.set(40);
-            store
-                .states
-                .borrow_mut()
-                .insert(state_key(KEY), state.to_vec());
-            done(door_pass(&store, headers, terms, u64::MAX, u64::MAX, usize::MAX).await).await
-        }
-
         /// The door's steps short of the output's word: the structure, the
         /// scripts, the roots.
         async fn before_the_output(bytes: &[u8], headers: &Roots) -> Result<String, String> {
             let value = json!(bytes);
             let carrier = Carrier::of(&value).ok_or("no carrier")?;
-            match read(None, Pass::Structure, &mut carrier.chunks(0), None).await? {
+            match read(Pass::Structure, &mut carrier.chunks(0), None).await? {
                 Reading::Valid(..) => {}
                 Reading::Refused(v) => {
                     return Ok(format!("REFUSED structure {}", short(format!("{v:?}"))))
                 }
                 Reading::Paused(_) => return Err("paused".into()),
             }
-            let cursor = match read(None, Pass::Scripts, &mut carrier.chunks(0), None).await? {
-                Reading::Valid(c, _) => c,
+            let whole = match read(Pass::Scripts, &mut carrier.chunks(0), None).await? {
+                Reading::Valid(whole) => whole,
                 Reading::Refused(v) => {
                     return Ok(format!("REFUSED scripts {}", short(format!("{v:?}"))))
                 }
                 Reading::Paused(_) => return Err("paused".into()),
             };
-            match roots_word(&roots_of(&cursor), 0, None, headers, 0).await {
+            match roots_word(&whole.roots, 0, None, headers, 0).await {
                 Rooted::Word {
                     word: PaymentVerdict::Verified { .. },
                     ..
@@ -3323,7 +3872,7 @@ pub(crate) mod tests {
             }
         }
 
-        /// The tip at the end of a reading of `pass`: the proof the cursor
+        /// The tip at the end of a reading of `pass`: the proof the reading
         /// lists, the subject's length, and the proof `paid_by` hands on (its
         /// line: none for a subject of 64 bytes).
         async fn tip_seen(
@@ -3332,11 +3881,9 @@ pub(crate) mod tests {
         ) -> Result<Option<(Option<u64>, usize, Option<u64>)>, String> {
             let value = json!(bytes);
             let carrier = Carrier::of(&value).ok_or("no carrier")?;
-            match read(None, pass, &mut carrier.chunks(0), None).await? {
-                Reading::Valid(cursor, _) => {
-                    let tip = tip_of(&cursor)
-                        .map_err(|e| format!("{e:?}"))?
-                        .ok_or("no tip")?;
+            match read(pass, &mut carrier.chunks(0), None).await? {
+                Reading::Valid(whole) => {
+                    let tip = whole.tip.ok_or("no tip")?;
                     let raw = subject_raw(bytes[tip.at as usize..].to_vec(), &tip.txid)
                         .map_err(|e| format!("{e:?}"))?;
                     // The proof `paid_by` hands on, by its own line.
@@ -3348,155 +3895,50 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        async fn every_sixty_four_byte_shape_at_every_pause_point_is_the_librarys_verdict() {
-            let mut table = String::new();
-            let mut faults: Vec<String> = Vec::new();
+        async fn every_sixty_four_byte_shape_at_every_stop_is_the_librarys_verdict() {
             for shape in shapes() {
+                let name = shape.name;
                 let bytes = written(&shape.beef);
-                let tracker = tracker_of(&shape.answers);
-                let library = verify_stream(&bytes[..], &tracker, None);
-                let lib_valid = matches!(library, Ok(Verdict::Valid { .. }));
-                let lib_said = match &library {
-                    Ok(Verdict::Valid { .. }) => "Valid".to_string(),
-                    other => short(format!("{other:?}")),
-                };
-                let lib_bytes = bytes.clone();
-                let lib_pauses = match catch_unwind(AssertUnwindSafe(|| {
-                    paused_resume_equals_whole(lib_bytes, &tracker, shape.name)
-                })) {
-                    Ok(()) => "ok".to_string(),
-                    Err(e) => {
-                        let msg = e
-                            .downcast_ref::<String>()
-                            .cloned()
-                            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
-                            .unwrap_or_default();
-                        faults.push(format!(
-                            "{}: the library's own paused != whole: {msg}",
-                            shape.name
-                        ));
-                        short(format!("PANIC {msg}"))
-                    }
-                };
-                // (c) the tip, at the end of each pass.
-                let tip_s = tip_seen(&bytes, Pass::Structure).await;
-                let tip_c = tip_seen(&bytes, Pass::Scripts).await;
-                if matches!((&tip_s, &tip_c), (Ok(Some(_)), Ok(Some(_)))) && tip_s != tip_c {
-                    faults.push(format!(
-                        "{}: the tip differs between the passes: {tip_s:?} / {tip_c:?}",
-                        shape.name
-                    ));
+                let library = verify_stream(&bytes[..], tracker_of(&shape.answers), None);
+                let valid = matches!(library, Ok(Verdict::Valid { .. }));
+                // (c) the tip, the same at the end of each pass, and the proof
+                // handed on with it.
+                let tips = [
+                    tip_seen(&bytes, Pass::Structure).await.expect("a reading"),
+                    tip_seen(&bytes, Pass::Scripts).await.expect("a reading"),
+                ];
+                if let [Some(structure), Some(scripts)] = &tips {
+                    assert_eq!(structure, scripts, "{name}");
                 }
-                let tip_said = match &tip_s {
-                    Ok(Some((listed, len, handed))) => {
-                        if *handed != shape.expect_proof {
-                            faults.push(format!(
-                                "{}: tip handed {handed:?}, expected {:?}",
-                                shape.name, shape.expect_proof
-                            ));
-                        }
-                        format!("listed {listed:?}, len {len}, handed {handed:?}")
-                    }
-                    Ok(None) => "no tip (refused)".to_string(),
-                    Err(e) => {
-                        faults.push(format!("{}: tip error {e}", shape.name));
-                        format!("ERR {e}")
-                    }
-                };
+                if let Some((_, _, handed)) = tips[0] {
+                    assert_eq!(handed, shape.expect_proof, "{name}");
+                }
                 let headers = headers_of(&shape.answers);
-                let pre = before_the_output(&bytes, &headers).await;
+                let before = before_the_output(&bytes, &headers).await.expect("a word");
                 for (label, script, satoshis, meets) in &shape.terms {
                     let terms = Terms {
                         output_index: 0,
                         expected_script: script,
                         required_satoshis: *satoshis,
                     };
-                    let value = json!(bytes);
-                    let inline =
-                        verify_inline(&Carrier::of(&value).unwrap(), &terms, Some(&headers))
-                            .await
-                            .map_err(|e| format!("{e:?}"));
-                    let store = MemStore::with(KEY, &bytes);
-                    store.chunk.set(40);
-                    let one = done(
-                        door_pass(&store, &headers, &terms, u64::MAX, u64::MAX, usize::MAX).await,
-                    )
-                    .await;
-                    let one_said = match &one {
-                        Ok(v) => said(v),
-                        Err(e) => format!("ERR {e}"),
-                    };
-                    // (a) inline == one pass at rest.
-                    if inline != one {
-                        faults.push(format!(
-                            "{} [{label}]: inline {inline:?} != at rest {one:?}",
-                            shape.name
-                        ));
-                    }
-                    // (a) every pause point: a slice of no time (a pause at
-                    // every element of the structure and the scripts, and one
-                    // lookup a pass at the roots), and one input a pass
-                    // (pauses between a transaction's inputs).
-                    let mut walked = [[0usize; 4]; 2]; // per walk: structure, scripts, roots, inside a transaction
-                    let mut resumed_bad = 0usize;
-                    for (w, (millis, inputs)) in
-                        [(0u64, u64::MAX), (u64::MAX, 1u64)].into_iter().enumerate()
-                    {
-                        match walk(&bytes, &headers, &terms, millis, inputs).await {
-                            Ok((walked_to, states)) => {
-                                if Ok(&walked_to) != one.as_ref() {
-                                    faults.push(format!("{} [{label}]: the walk's verdict {} != one pass {one_said}", shape.name, said(&walked_to)));
-                                }
-                                for (pending, state) in &states {
-                                    match pending.phase {
-                                        Phase::Structure => walked[w][0] += 1,
-                                        Phase::Scripts => walked[w][1] += 1,
-                                        Phase::Roots => walked[w][2] += 1,
-                                    }
-                                    if pending.input.is_some() {
-                                        walked[w][3] += 1;
-                                    }
-                                    let again = resumed(&bytes, &headers, &terms, state).await;
-                                    if again != one {
-                                        resumed_bad += 1;
-                                        faults.push(format!(
-                                            "{} [{label}]: RESUMED at {:?} el {} input {:?} said {again:?}, one pass {one_said}",
-                                            shape.name, pending.phase, pending.elements, pending.input
-                                        ));
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                faults.push(format!("{} [{label}]: walk error {e}", shape.name))
-                            }
-                        }
-                    }
+                    // (a) every stop comes to the answer of one whole read.
+                    let name = format!("{name} [{label}]");
+                    let (one, stops) =
+                        at_every_stop(&name, &bytes, &headers, &terms, work_units_per_input())
+                            .await;
+                    assert!(!stops.is_empty(), "{name}: a reading stopped at least once");
                     // (b) the door's verdict held to the library's.
-                    let door_ok =
-                        matches!(&one, Ok(v) if matches!(v.word, PaymentVerdict::Verified { .. }));
-                    let (compared, equal) = if *meets {
-                        ("verdict", door_ok == lib_valid)
+                    let door = if *meets {
+                        matches!(&one, Ok(v) if matches!(v.word, PaymentVerdict::Verified { .. }))
                     } else {
-                        let pre_ok = matches!(&pre, Ok(s) if s == "ACCEPTED");
-                        ("before the output", pre_ok == lib_valid)
+                        before == "ACCEPTED"
                     };
-                    if !equal {
-                        faults.push(format!("{} [{label}]: DIFFERS ({compared}): library {lib_said}, door {one_said}, before the output {pre:?}", shape.name));
-                    }
-                    let _ = writeln!(
-                        table,
-                        "{} | terms {label}{} | library {lib_said} | door {one_said} | before-output {} | {} ({compared}) | tip {tip_said} | pauses walked (no-time slice) structure {} scripts {} roots {}; (one-input slice) structure {} scripts {} roots {} inside-tx {} | resumed!=one {resumed_bad} | inline==one {} | library paused==whole {lib_pauses}",
-                        shape.name,
-                        if *meets { "" } else { " (unmet by a subject of 64 bytes)" },
-                        match &pre { Ok(s) => s.clone(), Err(e) => format!("ERR {e}") },
-                        if equal { "EQUAL" } else { "DIFFERS" },
-                        walked[0][0], walked[0][1], walked[0][2], walked[1][0], walked[1][1], walked[1][2], walked[1][3] + walked[0][3],
-                        inline == one,
+                    assert_eq!(
+                        door, valid,
+                        "{name}: library {library:?}, door {one:?}, before the output {before}"
                     );
                 }
             }
-            println!("{table}");
-            assert!(faults.is_empty(), "{}", faults.join("\n"));
         }
 
         /// The parent and the 64-byte child, the child naming a proof that
@@ -3513,12 +3955,11 @@ pub(crate) mod tests {
         /// does not carry it. The door's verdict for such a bundle is the
         /// library's own (`verify_stream` over the same bytes and header
         /// answers, in its words, `refusal_word`): inline, at rest in one
-        /// pass, and resumed from every state the door saves, under a slice
-        /// of no time and under a slice of one input, at the door's terms
-        /// and at terms the entry's own output meets. No reading of it ends
-        /// valid, so the door hands no proof on with it.
+        /// request, and from every point a reading can stop at, at the door's
+        /// terms and at terms the entry's own output meets. No reading of it
+        /// ends valid, so the door hands no proof on with it.
         #[tokio::test]
-        async fn a_64_byte_entry_naming_a_proof_that_does_not_carry_it_is_the_librarys_verdict_at_every_pause_point(
+        async fn a_64_byte_entry_naming_a_proof_that_does_not_carry_it_is_the_librarys_verdict_at_every_stop(
         ) {
             const NAME: &str = "a 64-byte entry naming a proof that does not carry it";
             let (beef, answers) = sixty_four_naming_a_proof_not_carrying_it();
@@ -3530,56 +3971,21 @@ pub(crate) mod tests {
                 !matches!(library, Verdict::Valid { .. }),
                 "{NAME}: the library's verdict is a refusal: {library:?}"
             );
-            paused_resume_equals_whole(bytes.clone(), &tracker, NAME);
             let expected = refusal_word(library.clone());
             assert_eq!(tip_seen(&bytes, Pass::Structure).await, Ok(None));
             assert_eq!(tip_seen(&bytes, Pass::Scripts).await, Ok(None));
-            let mut points = Vec::new();
             for (label, script, satoshis, _) in [DOOR, OWN] {
                 let terms = Terms {
                     output_index: 0,
                     expected_script: script,
                     required_satoshis: satoshis,
                 };
-                let value = json!(bytes);
-                let inline = verify_inline(&Carrier::of(&value).unwrap(), &terms, Some(&headers))
-                    .await
-                    .expect("inline reads");
-                let store = MemStore::with(KEY, &bytes);
-                store.chunk.set(40);
-                let one =
-                    done(door_pass(&store, &headers, &terms, u64::MAX, u64::MAX, usize::MAX).await)
-                        .await
-                        .expect("one pass");
-                assert_eq!(one, expected, "{NAME} [{label}]: one pass is the library's");
-                assert_eq!(inline, one, "{NAME} [{label}]: inline is one pass");
-                for (millis, inputs) in [(0u64, u64::MAX), (u64::MAX, 1u64)] {
-                    let (walked_to, states) = walk(&bytes, &headers, &terms, millis, inputs)
-                        .await
-                        .expect("the walk ends");
-                    assert_eq!(walked_to, one, "{NAME} [{label}]: the walk's verdict");
-                    for (pending, state) in &states {
-                        let again = resumed(&bytes, &headers, &terms, state)
-                            .await
-                            .expect("the state resumes");
-                        assert_eq!(
-                            again, one,
-                            "{NAME} [{label}]: resumed at {:?} el {} input {:?}",
-                            pending.phase, pending.elements, pending.input
-                        );
-                        points.push(format!(
-                            "{label} slice({millis},{inputs}) {:?} el {} input {:?}",
-                            pending.phase, pending.elements, pending.input
-                        ));
-                    }
-                }
+                let name = format!("{NAME} [{label}]");
+                let (one, stops) =
+                    at_every_stop(&name, &bytes, &headers, &terms, work_units_per_input()).await;
+                assert_eq!(one, Ok(expected.clone()), "{name}: the library's");
+                assert!(!stops.is_empty(), "{name}: a reading stopped at least once");
             }
-            println!(
-                "{NAME}: library {library:?}; door {:?}; {} pause points resumed to it: {points:?}",
-                expected.word,
-                points.len()
-            );
-            assert!(!points.is_empty(), "{NAME}: the door paused at least once");
         }
     }
 }

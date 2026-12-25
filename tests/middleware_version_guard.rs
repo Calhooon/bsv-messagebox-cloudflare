@@ -130,13 +130,13 @@ fn cargo_toml_has_no_patch_section() {
 /// The 0.8 line (the relay's 0.7.1; 0.8.1 moves the copy to bsv-rs 0.8.2,
 /// read: `Error::WalletTransport { status, detail }` for a bare 502, 503 or
 /// 504, a connection error or a timeout, additive under `#[non_exhaustive]`;
-/// the busy word, the wire and the cursor unchanged; the relay matches no
+/// the busy word and the wire unchanged; the relay matches no
 /// error text): the payment words are
 /// bsv-middleware-rs 0.6.2's, built on the relay's bsv-rs 0.8.16 (0.8.15, 0.8.14, 0.8.12, 0.8.11, 0.8.3, 0.8.2 before; 0.6.1 on
 /// 0.7.0 from the relay's 0.6.0, 0.5.0 on 0.6.0 from the relay's 0.5.0,
 /// 0.4.1 on 0.4.5 before), and
 /// bsv-rs is one copy. The door keeps its own
-/// reading (the structure, the scripts, the cursor at rest) and hands the
+/// reading (the structure, the scripts) and hands the
 /// middleware the subject alone, for the output check
 /// (`verify_payment_output_only` over a byte source). No bsv-rs 0.3 is in the
 /// graph and the manifest names no second copy. A move of either is a move of

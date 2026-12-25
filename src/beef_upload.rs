@@ -22,8 +22,7 @@
 //! `payments::payment_budget_bytes()` is refused 413 `ERR_PAYMENT_SIZE` from its
 //! stored length (`beef_door::verify_at_rest_within`); one within it is never
 //! held whole while it is verified, and a verification one request cannot
-//! finish saves its cursor beside the object and the same request again
-//! continues. This module covers steps 1–2 AND
+//! finish is read again whole by the same request sent again. This module covers steps 1–2 AND
 //! the R2 side of step 5: the door's store, the spool and the cleanup.
 
 use crate::beef_door::{BeefStore, Chunks, Stamp};

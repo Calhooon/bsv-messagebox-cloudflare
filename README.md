@@ -47,8 +47,11 @@ objects.
 ## Messages and payment words
 
 The paid door checks the fee and verifies BEEF ancestry and unproven spends.
-It reads BEEF as a stream, including R2 objects, with a saved cursor when a
-request pauses between elements or inputs. A local script-work or stack-memory decline
+It reads BEEF as a stream, including R2 objects. A bundle's verdict is one whole
+read's: a reading that stops short (the first request for an R2 object has a slice of
+time and of work) is answered `ERR_PAYMENT_PENDING`, and the same request again reads
+the bundle from its first byte, with no slice. Header lookups are at most 500 a request;
+a bundle with more roots takes a request for each 500, each after a whole read. A local script-work or stack-memory decline
 is no verdict on the payment: the payment is not judged.
 
 | HTTP | Word | Meaning |
@@ -64,7 +67,7 @@ is no verdict on the payment: the payment is not judged.
 | 422 | `ERR_PAYMENT_MEMORY` | Not judged: this host declined memory for a script of an unproven transaction in the payment's BEEF, the payment itself or one of its ancestors, at its stack-memory bound (1,000,000 bytes per stack, named in `budget`) or for a step. The bound is this host's, not a rule of the chain, and the answer is no verdict on the payment. `txid` and `input` name that transaction and input; the `description` is one sentence that says so. The way out, the free one first: present the payment again once that transaction has its proof (a transaction with its own proof is not run), or pay with other coins. Each decline is logged for the operator (`AUDIT payment.not_judged`). |
 | 500 | `ERR_SERVER_MISCONFIGURED` | No header service is configured. |
 | 503 | `ERR_PAYMENT_UNAVAILABLE` | The header service could not answer: send the same request again. Or the payment's claim, or the send's message ids, could not be read (the claim's table not migrated among the reasons): the send was not served, and nothing was charged or stored. |
-| 503 | `ERR_PAYMENT_PENDING` | Reading paused; repeat the same request to resume. |
+| 503 | `ERR_PAYMENT_PENDING` | The reading stopped short, or roots are left to ask: repeat the same request. The bundle is read again from its first byte. |
 | 503 | `ERR_PAYMENT_CHANGED` | Object changed between verification and hand-off. |
 | 503 | `ERR_AUTH_BODIES_FULL` | Any authenticated route, and `/push`, `/session/attest` and `/broadcast` after their bearer: this host is holding as many request bodies as it reads at once; send the same request again after the `Retry-After` seconds. A bound of this host, not a fault of the request. Unsigned (no caller is authenticated yet). |
 | 413, 503, 408 | (plain text) | The Socket.IO polling POST (`POST /socket.io/?transport=polling&sid=…`): its body is over 1,000,000 bytes, the `maxPayload` the Engine.IO handshake names (413, before the body is read where its declared length is over, and the read stops one byte past it); this host is reading as many polling bodies as it reads at once, 4 MiB, a count of the polling POST's own (503, with `Retry-After`); the body did not arrive within 30 seconds (408). `text/plain` with the CORS headers of the route's other polling answers; the text is one sentence naming the bound. |
@@ -81,7 +84,8 @@ wrangler.toml, read at build time beside `work_units` (rebuild after changing it
 bytes (600 KiB) when the key is absent; a value that is not a whole number of bytes above
 zero stops the build. An
 ordinary payment is about a kilobyte (in 727 real payments the median was 1.2 KB and the
-largest 434 KB); a host that must read a larger payment raises the setting. The rest of the
+largest 434 KB); a host that must read a larger payment raises the setting, and
+`cpu_ms` with it: one request reads the whole payment. The rest of the
 body keeps its own bound (12 MiB). A Worker's isolate is memory-limited, and a door bounds
 what it reads.
 
@@ -119,8 +123,8 @@ socket's at `src/compose.ts:195`).
 per-input budget; changing it requires a rebuild. bsv-rs reserves reached
 opcodes and hash bytes before doing that work. The work refusal carries
 `resource`, `input`, `budget`, `workSpent`, `attempted`, `offset` and `txid`.
-Every resumed reader receives the budget again; the cursor does not store it.
-There is no resume within a script and this is not a wall-clock guarantee.
+Every reader receives the budget. No reading stops within a script, and this is
+not a wall-clock guarantee.
 
 ## Build and gate
 

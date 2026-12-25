@@ -13,9 +13,8 @@
 //! - the megabytes in outputs nothing in the BEEF spends: the door runs the
 //!   scripts (NL-4c), so the reader keeps every output until an input spends
 //!   it, and these are held to the end of the reading. The peak is the order
-//!   of the unspent bytes, twice (the reader's state and the cursor taken
-//!   from it at the end). Named here, not hidden: it is the cost of refusing
-//!   a spend no script allows in one pass.
+//!   of the unspent bytes, once. Named here, not hidden: it is the cost of
+//!   refusing a spend no script allows in one pass.
 
 use bsv_middleware_rs::{HeaderLookupError, HeaderService, PaymentVerdict};
 use bsv_rs::primitives::sha256d;
@@ -368,7 +367,7 @@ fn the_door_holds_an_element_and_its_index_never_the_object() {
     );
 
     // The same megabytes in outputs nothing spends: held until the reading
-    // ends, in the reader's state and once more in the cursor taken from it.
+    // ends, in the reader's state.
     let unspent = 9;
     let (size, peak, seconds) = measure(unspent, Ballast::Unspent(MIB));
     eprintln!(
@@ -380,8 +379,8 @@ fn the_door_holds_an_element_and_its_index_never_the_object() {
         "outputs nothing spends are held to the end: {peak}"
     );
     assert!(
-        peak < 2 * held + 4 * MIB,
-        "twice the unspent bytes and an element, no more: {peak}"
+        peak < held + 8 * MIB,
+        "the unspent bytes and the element in hand, no more: {peak}"
     );
 
     // 100,000 small links: the index is the memory.

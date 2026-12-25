@@ -594,15 +594,14 @@ fn paused_inside(pending: &[Value]) -> Vec<u64> {
 
 const PACED: usize = 20_000;
 
-/// The clock between inputs (bsv-rs 0.4.4's `step_until`): a paid subject
-/// wider than the slice pauses inside itself, between two of its inputs, on
-/// the inline path and the at-rest path alike. The pending answer names the
-/// input reached (the BUMP and the parent read, the subject in hand); the
-/// next request resumes at that input, never at the subject's first, and
-/// the verdict is the verdict of one request. Through 0.4.3 the clock was
-/// looked at between elements only, so the subject was one unbroken walk.
+/// The clock between inputs (bsv-rs 0.4.4's `step_until`): the first request
+/// for a paid subject wider than the slice stops inside it, between two of its
+/// inputs, on the inline path and the at-rest path alike, and its pending
+/// answer names the input reached (the BUMP and the parent read, the subject
+/// in hand). The next request reads the bundle whole, and the verdict is the
+/// verdict of one request.
 #[test]
-fn a_paid_subject_wider_than_the_slice_pauses_between_its_inputs_and_resumes_there() {
+fn a_paid_subject_wider_than_the_slice_stops_between_its_inputs_and_is_read_again_whole() {
     let (beef, root) = wide(PACED, true);
     for path in [Path::AtRest, Path::Inline] {
         let (run, pending, _) = paced(
@@ -615,32 +614,20 @@ fn a_paid_subject_wider_than_the_slice_pauses_between_its_inputs_and_resumes_the
             u64::MAX,
         );
         let inputs = paused_inside(&pending);
-        eprintln!(
-            "hostile_wide_door {path:?}: paid, {PACED} inputs, a slice of 5,000 clock reads: {:?}, {} pending, paused inside the subject at inputs {inputs:?}, {} elements scripted, {} roots asked",
-            run.answer.as_ref().map_err(|(s, b)| (s, &b["description"])),
-            run.pending,
-            run.scripted,
-            run.asked
-        );
         assert_eq!(run.answer, Ok(FEE), "{path:?}: the verdict of one request");
+        assert_eq!(run.pending, 1, "{path:?}: one reading stops: {pending:?}");
+        assert_eq!(inputs.len(), 1, "{path:?}: inside the subject: {pending:?}");
         assert!(
-            inputs.len() >= 3,
-            "{path:?}: paused inside the subject: {pending:?}"
-        );
-        assert!(
-            inputs.windows(2).all(|w| w[0] < w[1]),
-            "{path:?}: each request resumes at the input reached, never at the first: {inputs:?}"
-        );
-        assert!(
-            inputs.iter().all(|&i| 0 < i && i < PACED as u64),
+            0 < inputs[0] && inputs[0] < PACED as u64,
             "{path:?}: between two inputs: {inputs:?}"
         );
-        for body in pending.iter().filter(|b| b["input"].is_u64()) {
-            assert_eq!(body["elements"], 2, "{path:?}: the subject in hand: {body}");
-        }
         assert_eq!(
-            run.scripted, 3,
-            "{path:?}: the subject is stepped once, however many requests it spans"
+            pending[0]["elements"], 2,
+            "{path:?}: the subject in hand: {pending:?}"
+        );
+        assert_eq!(
+            run.scripted, 5,
+            "{path:?}: the BUMP and the parent, then the three elements of a whole reading"
         );
         assert_eq!(run.asked, 1, "{path:?}: the one root, after the scripts");
     }
@@ -649,9 +636,9 @@ fn a_paid_subject_wider_than_the_slice_pauses_between_its_inputs_and_resumes_the
 /// The slice in work (`Slices::inputs`, `SCRIPT_INPUTS_PER_PASS` in the
 /// Worker): a Worker's clock moves only at I/O, and between two inputs of a
 /// transaction in hand there is none, so under its clock the time slice
-/// alone never pauses inside the subject (the first run here: no input
-/// named). The input count does, at the inputs it names, and the resume
-/// reaches the same verdict.
+/// alone never stops inside the subject (the first run here: no input
+/// named). The input count does, once, at the input it names, and the next
+/// request reads the bundle whole to the same verdict.
 #[test]
 fn under_a_clock_that_moves_only_at_io_the_input_count_pauses_the_subject() {
     let (beef, root) = wide(PACED, true);
@@ -680,8 +667,9 @@ fn under_a_clock_that_moves_only_at_io_the_input_count_pauses_the_subject() {
             run.pending,
         );
         assert_eq!(run.answer, Ok(FEE), "{path:?}");
-        assert_eq!(inputs, [6_000, 12_000, 18_000], "{path:?}: {pending:?}");
-        assert_eq!(run.scripted, 3, "{path:?}");
+        assert_eq!(inputs, [6_000], "{path:?}: {pending:?}");
+        assert_eq!(run.pending, 1, "{path:?}");
+        assert_eq!(run.scripted, 5, "{path:?}");
         assert_eq!(run.asked, 1, "{path:?}");
     }
 }
@@ -838,10 +826,11 @@ fn the_widest_element_at_0_4_4() {
 /// The slice in weight (`Slices::weight`, `SCRIPT_WEIGHT_PER_PASS` in the
 /// Worker): a signature over the original digest (the CHRONICLE bit)
 /// serializes its whole transaction, so each input weighs the transaction's
-/// bytes and a request pauses when their sum passes the weight, though its
-/// count of inputs is far from spent. 300 signed inputs, a subject of about
-/// 44 KB: a weight of 2,000,000 pauses each resumed request after about 46
-/// of them, and the resume reaches the verdict of one request.
+/// bytes and the first request stops when their sum passes the weight, though
+/// its count of inputs is far from spent. 300 signed inputs, a subject of
+/// about 44 KB: a weight of 2,000,000 stops it after 46 of them or a few more
+/// (the subject's first bytes came with the parent's last), and the next
+/// request reaches the verdict of one request.
 #[test]
 fn an_input_over_the_original_digest_weighs_its_transaction() {
     let (beef, root) = signed_wide(300, SIGHASH_ALL | SIGHASH_FORKID | SIGHASH_CHRONICLE);
@@ -862,19 +851,14 @@ fn an_input_over_the_original_digest_weighs_its_transaction() {
         run.answer.as_ref().map_err(|(s, b)| (s, &b["description"])),
     );
     assert_eq!(run.answer, Ok(FEE));
-    assert!(inputs.len() >= 5, "{inputs:?}");
-    assert!(inputs.windows(2).all(|w| w[0] < w[1]), "{inputs:?}");
-    // A resumed request reads the subject first: each input weighs its bytes.
+    assert_eq!((run.pending, inputs.len()), (1, 1), "{pending:?}");
     let subject = pending[0]["size"].as_u64().unwrap() - pending[0]["offset"].as_u64().unwrap();
-    let per_request = 2_000_000u64.div_ceil(subject);
-    for w in inputs.windows(2) {
-        assert_eq!(
-            w[1] - w[0],
-            per_request,
-            "a resumed request runs the inputs a weight of 2,000,000 holds, of a {subject}-byte subject: {inputs:?}"
-        );
-    }
-    assert_eq!(run.scripted, 3);
+    let least = 2_000_000u64.div_ceil(subject);
+    assert!(
+        (least..2 * least).contains(&inputs[0]),
+        "the inputs a weight of 2,000,000 holds, of a {subject}-byte subject: {inputs:?}"
+    );
+    assert_eq!(run.scripted, 5);
     assert_eq!(run.asked, 1);
 }
 
@@ -963,32 +947,40 @@ fn r404_h1_one_paying_input_is_declined_by_work_before_the_slice() {
         assert_eq!(run.asked, 0, "declined before the fabricated root");
         assert_eq!(
             run.pending, 0,
-            "one input is declined, not resumed inside its script"
+            "one input is declined, never stopped inside its script"
         );
         assert!(run.took < Duration::from_millis(rust_message_box::beef_door::VERIFY_SLICE_MILLIS));
     }
 }
 
+/// A slice, on the ticking clock, that lasts the structure's reading and ends
+/// in the scripts': the door looks at the clock once a chunk of 64 KiB and
+/// once at the bundle's end.
+fn ends_in_the_scripts(beef: &[u8]) -> u64 {
+    beef.len().div_ceil(64 * 1024) as u64 + 2
+}
+
 #[test]
-fn r404_h1_work_is_reapplied_after_resume_on_both_spooled_paths() {
+fn r404_h1_work_is_applied_to_the_whole_reading_after_a_stop_on_both_spooled_paths() {
     let (beef, _) = single_input_work(10_000, 1_000_000);
     for path in [Path::AtRest, Path::Inline] {
         let (run, pending, _) = paced(
             &beef,
             WRONG_ROOT,
             path,
-            Clock::Frozen,
-            0,
+            Clock::Ticking,
+            ends_in_the_scripts(&beef),
             u64::MAX,
             u64::MAX,
         );
         eprintln!(
-            "R404-H1 resumed {path:?}: {:.3} ms, pending {}, {:?}",
+            "R404-H1 read again {path:?}: {:.3} ms, pending {}, {:?}",
             run.took.as_secs_f64() * 1e3,
             pending.len(),
             run.answer
         );
-        assert!(pending.iter().any(|p| p["phase"] == "scripts"));
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!(pending[0]["phase"], "scripts");
         let (status, body) = run.answer.unwrap_err();
         assert_eq!(status, 422, "{body}");
         assert_eq!(body["code"], "ERR_PAYMENT_WORK", "{body}");
@@ -1299,24 +1291,30 @@ fn the_same_frame_under_the_memory_budget_keeps_its_verdict() {
     }
 }
 
-/// The budget is set on every reader the door builds: a fresh one, and one
-/// resumed from a saved cursor between requests (bsv-rs's budgets are not
-/// cursor state). The frame is valid under bsv-rs's own default budget of
+/// The budget is set on every reader the door builds: the first request's, and
+/// the one that reads the bundle again after a stop. The frame is valid under bsv-rs's own default budget of
 /// 32,000,000 bytes per stack, so the door's answer is a decline only while
 /// the door sets its own.
 #[test]
-fn the_memory_budget_is_set_on_every_reader_including_a_resumed_one() {
+fn the_memory_budget_is_set_on_every_reader_including_one_after_a_stop() {
     let (beef, root) = stack_frame(PAST_THE_BUDGET);
     const { assert!(2 * PAST_THE_BUDGET < 32_000_000) };
     for path in [Path::AtRest, Path::Inline] {
-        let (run, pending, _) = paced(&beef, &root, path, Clock::Frozen, 0, u64::MAX, u64::MAX);
-        assert!(
-            pending.iter().any(|p| p["phase"] == "scripts"),
-            "{path:?}: the scripts were read by a resumed reader"
+        let millis = ends_in_the_scripts(&beef);
+        let (run, pending, _) = paced(
+            &beef,
+            &root,
+            path,
+            Clock::Ticking,
+            millis,
+            u64::MAX,
+            u64::MAX,
         );
+        assert_eq!(pending.len(), 1, "{path:?}: {pending:?}");
+        assert_eq!(pending[0]["phase"], "scripts", "{path:?}");
         declined_at_the_memory_budget(
             &run,
-            &format!("{path:?} resumed"),
+            &format!("{path:?} read again"),
             &stack_subject(PAST_THE_BUDGET),
             0,
         );

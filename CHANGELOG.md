@@ -6,6 +6,15 @@ tag publishes the release. Before 0.5.5 releases were cut from a private canonic
 repository with a release script that scrubbed every Cloudflare resource identifier;
 the `scrub` check (`tools/scrub.sh`) now holds that rule on every pull request.
 
+## [0.8.13] - 2026-12-25
+
+A bundle's verdict is one whole read's; a reading that stops short starts again from the bundle's first byte. No requirement moves: the lock moves this crate's own line alone. No migration.
+
+- **One whole read.** The payment door reads a bundle from its first byte to its verdict with one reader (`beef_door::read`). The first request for a payment at rest reads for its slices of time and work; one that stops short is answered 503 `ERR_PAYMENT_PENDING`, and the same request again reads the bundle from its first byte with no slice. Merkle roots are still asked at most 500 lookups a request (`ROOT_LOOKUPS_PER_PASS`), each request after a whole read of its own.
+- **The door's saved state** says that a reading stopped, and how many of a bundle's roots are carried, with the SHA-256 of the bundle's whole bytes and the SHA-256 of those roots. A saved count serves the bytes and the roots it was counted over and no others: every root of a bundle is asked of the header service before the payment is verified. The state holds no byte of the bundle and no place to read from. It carries the magic `RMBD5`; a state under any other magic is no state, and its object is read as one no request has read.
+- **The budgets are the same:** the payment's bytes (`[limits] payment_bytes`), the work and the stack memory of each input, on every reading. One request reads the whole payment, so a host that raises `payment_bytes` sizes `cpu_ms` to it.
+- **Tests.** `beef_door.rs`: a set of bundles (valid; each kind of invalid bytes the reading names; each spend this door refuses or declines; each word on the output and the roots), the failing element late in the bundle, stopped at every point a request can stop at, by the clock, between two inputs and at the roots: every answer is the answer of one whole read, inline and at rest. A saved count serves the bundle it was counted over and no other; an object replaced between two requests, at every stop, has the answer of its own whole read, every one of its roots asked; the readings of one request are of one bundle.
+
 ## [0.8.12] - 2026-11-28
 
 A delivery-fee payment is a receipt for one send: the relay claims the outpoint its payment door judged for the send it serves, in the same store batch as the send's rows and the fee it owes, and refuses a second use by name. A payment the wallet refuses is refused; a wallet that cannot answer defers its fee. The subject is announced only once the send is stored. The door asks that an Atomic BEEF's subject be written last. The door answers "mined" for its subject as bsv-rs's own rule does. No requirement moves: the lock moves this crate's own line alone. **One migration to apply: `0012_fee_claims.sql`.**
