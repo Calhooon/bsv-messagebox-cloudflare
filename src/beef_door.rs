@@ -2739,7 +2739,7 @@ pub(crate) mod tests {
         let max = u32::MAX;
 
         // Valid: a chain; a mined payment; three roots; a payment of six
-        // inputs (a stop between any two).
+        // inputs (its scripts stop between two of them, never at its end).
         let verified = "Verified { satoshis: 100 }";
         let (chain_bytes, oldest) = chain(12);
         let chain_bumps = [(HEIGHT, oldest)];
@@ -2763,7 +2763,7 @@ pub(crate) mod tests {
             (0..6).map(|vout| (id, vout, NONE, max)).collect();
         let subject = tx_of(&inputs, &[(FEE, PAID)], 0);
         let bytes = beef(&[(HEIGHT, id)], &[(Some(0), parent), (None, subject)], None);
-        all.push(Bundle::of(verified, bytes, &[(HEIGHT, id)], 2 * 3 + 5));
+        all.push(Bundle::of(verified, bytes, &[(HEIGHT, id)], 3 + 2 + 5));
 
         // A late entry between the fork and the payment: sound, then each
         // that is invalid bytes.
@@ -3026,13 +3026,21 @@ pub(crate) mod tests {
                 "{says}"
             );
         }
+        let mut faults = Vec::new();
         for b in &bundles {
             let (whole, stops) =
                 at_every_stop(&b.says, &b.bytes, &b.headers, &b.terms, b.work_units).await;
             let said = format!("{whole:?}");
-            assert!(said.contains(&b.says), "{}: {said}", b.says);
-            assert_eq!(stops.len(), b.stops, "{}: {stops:?}", b.says);
+            if !said.contains(&b.says) || stops.len() != b.stops {
+                faults.push(format!(
+                    "{}: {said}; {} stops, not {}: {stops:?}",
+                    b.says,
+                    stops.len(),
+                    b.stops
+                ));
+            }
         }
+        assert!(faults.is_empty(), "{}", faults.join("\n"));
     }
 
     #[tokio::test]
@@ -3587,7 +3595,7 @@ pub(crate) mod tests {
             for shape in shapes() {
                 let name = shape.name;
                 let bytes = written(&shape.beef);
-                let library = verify_stream(&bytes[..], &tracker_of(&shape.answers), None);
+                let library = verify_stream(&bytes[..], tracker_of(&shape.answers), None);
                 let valid = matches!(library, Ok(Verdict::Valid { .. }));
                 // (c) the tip, the same at the end of each pass, and the proof
                 // handed on with it.
