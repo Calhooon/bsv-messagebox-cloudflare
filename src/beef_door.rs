@@ -60,6 +60,9 @@
 //! stopped, and answers `Pending`; the next request reads the bundle again
 //! from its first byte, with no slice. Only the header lookups are spread over
 //! more requests (`ROOT_LOOKUPS_PER_PASS`), each after a whole read of its own.
+//! The count of the roots carried is kept with the SHA-256 of the bytes it was
+//! counted over and of those roots (`Rest`), and serves them and no others: a
+//! bundle is `Verified` with every one of its own roots asked.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -381,6 +384,8 @@ struct Reached {
 #[derive(Debug)]
 struct Whole {
     reached: Reached,
+    /// The SHA-256 of the bytes read, the bundle's first to its last.
+    bundle: Hash32,
     /// The subject the library's verdict names (the Atomic prefix's), if any.
     subject: Option<Hash32>,
     /// The roots its BUMPs claim, each once, lowest height first.
@@ -545,6 +550,7 @@ async fn read(
     ));
     verifier.set_memory_limit(Some(STACK_MEMORY_BYTES));
     let mut outline = Outline::default();
+    let mut bundle = Sha256::new();
     let mut reached = Reached::default();
     // Where the element in hand began, in the bytes handed over: an input
     // weighs what was fetched since.
@@ -581,6 +587,7 @@ async fn read(
                 roots.dedup();
                 return Ok(Reading::Valid(Whole {
                     reached,
+                    bundle: bundle.finalize(),
                     subject,
                     roots,
                     tip: outline.tip()?,
@@ -594,6 +601,7 @@ async fn read(
                 match chunks.next().await? {
                     Some(chunk) => {
                         outline.follow(&chunk);
+                        bundle.update(&chunk);
                         feed.push(chunk);
                     }
                     None => feed.end(),
@@ -1204,9 +1212,9 @@ pub fn state_key(key: &str) -> String {
     format!("door-state/{}", key)
 }
 
-/// The state's magic: `RMBD4` since 0.8.13. A state saved under another magic
+/// The state's magic: `RMBD5` since 0.8.13. A state saved under another magic
 /// is no state, and its object is read as one no request has read.
-const STATE_MAGIC: &[u8; 5] = b"RMBD4";
+const STATE_MAGIC: &[u8; 5] = b"RMBD5";
 
 /// Where a reading at rest is (0.4.4, bsv-low #591 H1): the structure, then
 /// (for a payment whose output pays) the scripts, then the roots.
@@ -1229,37 +1237,69 @@ impl Phase {
 }
 
 /// The door's state for one object at rest: that a reading of it stopped, or
-/// ended with roots still to ask. Nothing of the reading is in it: no verdict,
-/// and no place to read from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// ended with roots still to ask. A count of roots carried is kept with what it
+/// was counted over, the bundle's bytes and the roots themselves, and serves
+/// nothing else, whatever the store says of the object. Nothing of the reading
+/// is in it: no verdict, no byte of the bundle and no place to read from. The
+/// default is the state of a reading that stopped: no root is carried.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Rest {
-    /// The object the state is of.
-    stamp: Stamp,
+    /// The SHA-256 of the whole bytes the roots were read from.
+    bundle: Hash32,
+    /// The SHA-256 of the roots the count covers (`roots_digest`).
+    roots: Hash32,
     /// The roots asked and carried, in `Whole::roots`'s order.
     roots_asked: u64,
 }
 
+/// The SHA-256 of an ordered list of roots: each its height, then its hash.
+fn roots_digest(roots: &[(u64, Hash32)]) -> Hash32 {
+    let mut sha = Sha256::new();
+    for (height, root) in roots {
+        sha.update(&height.to_le_bytes()).update(root);
+    }
+    sha.finalize()
+}
+
 impl Rest {
-    /// The magic, the size, the roots asked, then the etag to the end.
+    /// The state of a bundle whose first `carried` roots are carried.
+    fn carried(whole: &Whole, carried: usize) -> Self {
+        Self {
+            bundle: whole.bundle,
+            roots: roots_digest(&whole.roots[..carried]),
+            roots_asked: carried as u64,
+        }
+    }
+
+    /// The place of the first root of `whole` still to ask: past the count's
+    /// roots when `whole` is the very bytes and roots it was counted over, and
+    /// the first root otherwise. A count that leaves no root to ask is no
+    /// count.
+    fn first_to_ask(&self, whole: &Whole) -> usize {
+        usize::try_from(self.roots_asked)
+            .ok()
+            .filter(|asked| *asked < whole.roots.len() && *self == Self::carried(whole, *asked))
+            .unwrap_or(0)
+    }
+
+    /// The magic, the bundle's hash, the roots' hash, the count.
     fn to_binary(&self) -> Vec<u8> {
         let mut out = STATE_MAGIC.to_vec();
-        out.extend_from_slice(&self.stamp.size.to_le_bytes());
+        out.extend_from_slice(&self.bundle);
+        out.extend_from_slice(&self.roots);
         out.extend_from_slice(&self.roots_asked.to_le_bytes());
-        out.extend_from_slice(self.stamp.etag.as_bytes());
         out
     }
 
     /// The state from its bytes; anything else is no state.
     fn from_binary(bin: &[u8]) -> Option<Self> {
         let rest = bin.strip_prefix(STATE_MAGIC)?;
-        let (size, rest) = rest.split_first_chunk::<8>()?;
-        let (roots_asked, etag) = rest.split_first_chunk::<8>()?;
+        let (bundle, rest) = rest.split_first_chunk::<32>()?;
+        let (roots, rest) = rest.split_first_chunk::<32>()?;
         Some(Self {
-            stamp: Stamp {
-                size: u64::from_le_bytes(*size),
-                etag: String::from_utf8(etag.to_vec()).ok()?,
-            },
-            roots_asked: u64::from_le_bytes(*roots_asked),
+            bundle: *bundle,
+            roots: *roots,
+            roots_asked: u64::from_le_bytes(rest.try_into().ok()?),
         })
     }
 }
@@ -1313,10 +1353,11 @@ pub struct Slices<'a> {
 
 /// The object at `key` through the door, for one request: read from its first
 /// byte as a stream, never held whole. The first request reads for its slices;
-/// one that stops short says so beside the object, and the next reads the
-/// whole again from the first byte with no slice, so at most one reading of an
-/// object stops. A state of another upload of the object (a different size or
-/// etag) is dropped. `lookups` is the slice every request keeps.
+/// one that stops short says so beside the object, and a request that finds
+/// that reads the whole from the first byte with no slice. A saved count of
+/// roots carried serves the bytes it was counted over and no others (`Rest`);
+/// for any other bytes at the key every root is asked. `lookups` is the slice
+/// every request keeps.
 ///
 /// The order (0.4.4, bsv-low #591 H1): the structure is read to its end with
 /// no script run, the paying output judged on the subject, and only a payment
@@ -1415,10 +1456,8 @@ async fn door_at_rest(
         .load(&state_key)
         .await
         .map_err(source)?
-        .and_then(|bin| Rest::from_binary(&bin))
-        .filter(|rest| rest.stamp == stamp);
+        .and_then(|bin| Rest::from_binary(&bin));
     let since = Since::now(slices, saved.is_some());
-    let roots_asked = saved.map_or(0, |rest| rest.roots_asked);
     let open = async |at: u64| -> Result<Box<dyn Chunks>, DoorError> {
         store.open(key, at, &stamp).await.map_err(source)
     };
@@ -1429,11 +1468,7 @@ async fn door_at_rest(
             .await
             .map_err(source)
     };
-    let pause = async |phase: Phase, reached: Reached, roots_asked: u64, roots: u64| {
-        let rest = Rest {
-            stamp: stamp.clone(),
-            roots_asked,
-        };
+    let pause = async |phase: Phase, reached: Reached, rest: Rest, roots: usize| {
         store
             .save(&state_key, rest.to_binary())
             .await
@@ -1444,8 +1479,8 @@ async fn door_at_rest(
             input: reached.input,
             offset: reached.offset,
             size: stamp.size,
-            roots_asked,
-            roots,
+            roots_asked: rest.roots_asked,
+            roots: roots as u64,
         }))
     };
     let done = async |verdict: DoorVerdict| {
@@ -1455,8 +1490,11 @@ async fn door_at_rest(
     let whole = match reading(Pass::Structure).await? {
         Reading::Valid(whole) => whole,
         Reading::Refused(refused) => return done(refusal_word(refused)).await,
-        Reading::Paused(reached) => return pause(Phase::Structure, reached, 0, 0).await,
+        Reading::Paused(reached) => {
+            return pause(Phase::Structure, reached, Rest::default(), 0).await
+        }
     };
+    let judged_bytes = whole.bundle;
     // The output, before a script runs: the subject alone is read again, one
     // element; a mined subject's BUMP, one BUMP in hand.
     let paid = paid_by(&whole, terms, &open).await;
@@ -1472,23 +1510,42 @@ async fn door_at_rest(
     let whole = match reading(Pass::Scripts).await? {
         Reading::Valid(whole) => whole,
         Reading::Refused(refused) => return done(refusal_word(refused)).await,
-        Reading::Paused(reached) => return pause(Phase::Scripts, reached, 0, 0).await,
+        Reading::Paused(reached) => {
+            return pause(Phase::Scripts, reached, Rest::default(), 0).await
+        }
     };
-    let roots = whole.roots.len() as u64;
-    // A place past the roots is no place: every root is asked.
-    let from = usize::try_from(roots_asked)
-        .ok()
-        .filter(|place| *place < whole.roots.len())
-        .unwrap_or(0);
+    // One verdict is of one bundle: the scripts and the roots are of the bytes
+    // whose output was judged.
+    if whole.bundle != judged_bytes {
+        return Err(DoorError::Source(
+            "the object changed while it was read".to_string(),
+        ));
+    }
+    let roots = whole.roots.len();
+    let from = saved.map_or(0, |rest| rest.first_to_ask(&whole));
     match roots_word(&whole.roots, from, Some(slices.lookups), headers, satoshis).await {
-        Rooted::Paused(place) => pause(Phase::Roots, whole.reached, place as u64, roots).await,
+        Rooted::Paused(place) => {
+            pause(
+                Phase::Roots,
+                whole.reached,
+                Rest::carried(&whole, place),
+                roots,
+            )
+            .await
+        }
         Rooted::Word {
             word,
             failed_at: Some(place),
         } => {
             // A header service that could not answer keeps the roots already
             // carried: the retry asks from this one on.
-            pause(Phase::Roots, whole.reached, place as u64, roots).await?;
+            pause(
+                Phase::Roots,
+                whole.reached,
+                Rest::carried(&whole, place),
+                roots,
+            )
+            .await?;
             Ok(AtRest::Done(judged(word, txid)))
         }
         Rooted::Word { word, .. } => done(judged(word, txid)).await,
@@ -2093,6 +2150,9 @@ pub(crate) mod tests {
         states: RefCell<HashMap<String, Vec<u8>>>,
         opened: RefCell<Vec<u64>>,
         chunk: Cell<usize>,
+        /// Bytes that take the object's place, under its etag, before the
+        /// opening of this number.
+        then: RefCell<Option<(usize, Vec<u8>)>>,
     }
 
     impl MemStore {
@@ -2145,6 +2205,10 @@ pub(crate) mod tests {
             from: u64,
             stamp: &Stamp,
         ) -> Result<Box<dyn Chunks>, String> {
+            let opened = self.opened.borrow().len();
+            if let Some((_, bytes)) = self.then.borrow_mut().take_if(|(at, _)| *at == opened) {
+                self.put(key, &bytes, &stamp.etag);
+            }
             let objects = self.objects.borrow();
             let (bytes, etag) = objects.get(key).ok_or("no object")?;
             if *etag != stamp.etag {
@@ -2249,25 +2313,23 @@ pub(crate) mod tests {
         }
     }
 
-    /// The state says that a reading stopped and which roots were carried, and
-    /// reads back as it was written.
+    /// The state is a hash, a hash and a count, and reads back as it was
+    /// written; any other length is no state.
     #[test]
-    fn the_state_reads_back_and_holds_the_stamp_and_the_roots_asked() {
-        for etag in ["", "v1", "an etag of any length"] {
-            let rest = Rest {
-                stamp: Stamp {
-                    size: 614_400,
-                    etag: etag.to_string(),
-                },
-                roots_asked: 500,
-            };
-            let saved = rest.to_binary();
-            assert_eq!(saved.len(), 5 + 8 + 8 + etag.len());
-            assert_eq!(Rest::from_binary(&saved), Some(rest));
-            for cut in 0..5 + 8 + 8 {
-                assert_eq!(Rest::from_binary(&saved[..cut]), None, "cut at {cut}");
-            }
+    fn the_state_reads_back_and_is_two_hashes_and_a_count() {
+        let rest = Rest {
+            bundle: [0xaa; 32],
+            roots: [0xbb; 32],
+            roots_asked: 500,
+        };
+        let mut saved = rest.to_binary();
+        assert_eq!(saved.len(), 5 + 32 + 32 + 8);
+        for cut in 0..saved.len() {
+            assert_eq!(Rest::from_binary(&saved[..cut]), None, "cut at {cut}");
         }
+        assert_eq!(Rest::from_binary(&saved), Some(rest));
+        saved.push(0);
+        assert_eq!(Rest::from_binary(&saved), None, "a byte more");
     }
 
     /// A state under any other magic is no state: the next request reads the
@@ -2280,15 +2342,10 @@ pub(crate) mod tests {
         let headers = Roots::of(&[(HEIGHT, root)]);
         let whole_read = inline(&bytes, &headers).await;
         assert_eq!(whole_read.word, PaymentVerdict::Verified { satoshis: FEE });
-        for magic in [b"RMBD1", b"RMBD2", b"RMBD3"] {
-            // The layout those magics led: a phase, the size, the roots
-            // asked, the etag behind its length, then the rest.
-            let mut old = magic.to_vec();
-            old.push(2);
-            old.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-            old.extend_from_slice(&1u64.to_le_bytes());
-            old.extend_from_slice(&2u32.to_le_bytes());
-            old.extend_from_slice(b"v1BSC3");
+        for magic in [b"RMBD1", b"RMBD2", b"RMBD3", b"RMBD4"] {
+            // The door's own layout behind another magic.
+            let mut old = Rest::default().to_binary();
+            old[..5].copy_from_slice(magic);
             assert_eq!(Rest::from_binary(&old), None);
             let store = MemStore::with(KEY, &bytes);
             store.chunk.set(40);
@@ -2299,7 +2356,8 @@ pub(crate) mod tests {
             assert_eq!((first.phase, first.elements), (Phase::Structure, 1));
             assert_eq!(*store.opened.borrow(), [0], "from its first byte");
             let saved = store.state(KEY).expect("a stop saves the door's state");
-            assert!(saved.starts_with(b"RMBD4"));
+            assert_eq!(saved, Rest::default().to_binary());
+            assert!(saved.starts_with(b"RMBD5"));
             assert_eq!(
                 pass(&store, &headers, usize::MAX).await,
                 AtRest::Done(whole_read.clone())
@@ -2308,7 +2366,8 @@ pub(crate) mod tests {
         }
         let store = MemStore::with(KEY, &bytes);
         let past = Rest {
-            stamp: store.stamp(KEY).await.unwrap().unwrap(),
+            bundle: bsv_rs::primitives::sha256(&bytes),
+            roots: roots_digest(&[(u64::from(HEIGHT), root)]),
             roots_asked: 1,
         };
         store
@@ -2400,7 +2459,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_state_of_another_upload_is_dropped_and_the_reading_starts_over() {
+    async fn an_object_replaced_after_a_stop_is_read_from_its_first_byte() {
         let (bytes, root) = chain(30);
         let headers = Roots::of(&[(HEIGHT, root)]);
         let store = MemStore::with(KEY, &bytes);
@@ -2416,11 +2475,12 @@ pub(crate) mod tests {
         assert_eq!(other[amount_at], FEE as u8);
         other[amount_at] -= 1;
         store.put(KEY, &other, "v2");
-        let AtRest::Pending(first) = pass(&store, &headers, usize::MAX).await else {
-            panic!("a stop: no reading of these bytes has stopped before");
+        let opened = store.opened.borrow().len();
+        let AtRest::Done(verdict) = pass(&store, &headers, usize::MAX).await else {
+            panic!("a request that finds a stop reads the whole");
         };
-        assert_eq!(first.elements, 1, "read from the start");
-        let (verdict, _) = passes(&store, &headers, usize::MAX).await;
+        assert_eq!(store.opened.borrow()[opened..], [0], "from its first byte");
+        assert_eq!(store.state(KEY), None);
         // The subject's txid is no longer the prefix's.
         assert_eq!(
             verdict.named,
@@ -2541,10 +2601,22 @@ pub(crate) mod tests {
         bytes: &[u8],
         headers: &Roots,
         terms: &Terms<'_>,
+        slices: (u64, u64, usize),
+        work_units: u64,
+    ) -> (Answer, Vec<Pending>) {
+        requests_over(&[bytes], headers, terms, slices, work_units).await
+    }
+
+    /// `requests` over objects that take each other's place at the key, all
+    /// under one etag: each request finds the next, and the last stays.
+    async fn requests_over(
+        objects: &[&[u8]],
+        headers: &Roots,
+        terms: &Terms<'_>,
         (millis, inputs, lookups): (u64, u64, usize),
         work_units: u64,
     ) -> (Answer, Vec<Pending>) {
-        let store = MemStore::with(KEY, bytes);
+        let store = MemStore::with(KEY, objects[0]);
         // Smaller than any element, so a reading can stop after each.
         store.chunk.set(16);
         let ticks = Cell::new(0u64);
@@ -2564,6 +2636,9 @@ pub(crate) mod tests {
         };
         let mut stops = Vec::new();
         loop {
+            if let Some(bytes) = objects.get(stops.len()) {
+                store.put(KEY, bytes, "v1");
+            }
             let opened = store.opened.borrow().len();
             let answer = verify_at_rest(&store, KEY, terms, Some(headers), &slices).await;
             assert_eq!(store.opened.borrow()[opened], 0, "from its first byte");
@@ -2732,8 +2807,10 @@ pub(crate) mod tests {
     }
 
     /// The bundles: valid ones, one for each kind of invalid bytes a reading
-    /// of the door's can name, one for each spend it refuses or declines, and
-    /// one for each word on the output and the roots.
+    /// of the door's can name, one for each spend it refuses or declines (it
+    /// gives the reader no tip, so the two refusals judged against one,
+    /// `NonFinal` and `PrematureCoinbase`, are the declines `Finality` and
+    /// `CoinbaseMaturity`), and one for each word on the output and the roots.
     fn bundles() -> Vec<Bundle> {
         let mut all = Vec::new();
         let max = u32::MAX;
@@ -2964,6 +3041,26 @@ pub(crate) mod tests {
             ]
         });
         all.push(Bundle::of("check: CoinbaseMaturity", bytes, &bumps, two));
+        // Two mined outputs of all the money there is, and the spend of both.
+        let all_money = 2_100_000_000_000_000;
+        let rich = [[0x21u8; 32], [0x22; 32]].map(|prev| raw_tx(&prev, all_money, SPENT));
+        let ids = [txid(&rich[0]), txid(&rich[1])];
+        let more = [(HEIGHT + 1, ids[0]), (HEIGHT + 2, ids[1])];
+        let (bytes, bumps) = late(&more, SPENT, |_| {
+            let inputs = ids.map(|id| (id, 0, NONE, max));
+            vec![
+                entry(Some(1), &rich[0]),
+                entry(Some(2), &rich[1]),
+                entry(None, &tx_of(&inputs, &[(1, SPENT)], 0)),
+            ]
+        });
+        let three = (elements + 4) + (BEFORE + 4);
+        all.push(Bundle::of(
+            "why: InputValueOutOfRange",
+            bytes,
+            &bumps,
+            three,
+        ));
 
         // The output's words, after the structure and before a script.
         let word = |says: &str, terms: Terms<'static>| Bundle {
@@ -3041,6 +3138,209 @@ pub(crate) mod tests {
             }
         }
         assert!(faults.is_empty(), "{}", faults.join("\n"));
+    }
+
+    /// Three mined parents at `heights` and a payment of `satoshis` spending
+    /// the first: one length whatever the heights and the amount.
+    fn three_roots(heights: [u32; 3], satoshis: u64) -> (Vec<u8>, [Hash32; 3]) {
+        let parents = [1u8, 2, 3].map(|i| raw_tx(&[i; 32], 1_000, SPENT));
+        let ids = [0, 1, 2].map(|i| txid(&parents[i]));
+        let bumps = [0, 1, 2].map(|i| (heights[i], ids[i]));
+        let mut txs: Vec<(Option<u8>, Vec<u8>)> = (0..).map(Some).zip(parents).collect();
+        txs.push((None, raw_tx(&ids[0], satoshis, PAID)));
+        (beef(&bumps, &txs, None), ids)
+    }
+
+    /// Two bundles of one size, one after the other at one key under one etag.
+    /// The count saved over the first serves the first: the second's roots are
+    /// each asked, from its first, and its answer is one whole read's.
+    #[tokio::test]
+    async fn a_saved_count_serves_the_bundle_it_was_counted_over_and_no_other() {
+        let h = HEIGHT;
+        let (first, ids) = three_roots([h, h + 1, h + 2], FEE);
+        let (carried, _) = three_roots([h - 3, h - 2, h - 1], FEE);
+        let (not_carried, _) = three_roots([h - 4, h + 1, h + 2], FEE);
+        let mut known: Vec<(u32, Hash32)> =
+            (h - 3..).zip(ids.into_iter().cycle()).take(6).collect();
+        known.push((h - 4, [7; 32]));
+        let headers = Roots::of(&known);
+        // The last root's lookup cannot answer: the other way a count is kept.
+        let mut short = known.clone();
+        short.retain(|(height, _)| *height != h + 2);
+        let short = Roots::of(&short);
+
+        for (second, asks) in [
+            (&carried, vec![h - 3, h - 2, h - 1]),
+            (&not_carried, vec![h - 4]),
+        ] {
+            assert_eq!(first.len(), second.len());
+            let one = AtRest::Done(inline(second, &headers).await);
+            for lookup_fails in [false, true] {
+                let store = MemStore::with(KEY, &first);
+                let stamp = store.stamp(KEY).await.unwrap();
+                if lookup_fails {
+                    assert!(matches!(
+                        word(whole(&store, &short).await),
+                        PaymentVerdict::Unverifiable(UnverifiableReason::HeaderLookupFailed { .. })
+                    ));
+                } else {
+                    // The reading's stop, then two lookups.
+                    store.chunk.set(40);
+                    for _ in 0..2 {
+                        let answer = pass(&store, &headers, 2).await;
+                        assert!(matches!(answer, AtRest::Pending(_)), "{answer:?}");
+                    }
+                }
+                let saved = Rest::from_binary(&store.state(KEY).unwrap()).unwrap();
+                assert_eq!(saved.roots_asked, 2);
+                store.put(KEY, second, "v1");
+                assert_eq!(store.stamp(KEY).await.unwrap(), stamp, "one stamp");
+                let asked = headers.asked().len();
+                assert_eq!(whole(&store, &headers).await, one);
+                assert_eq!(headers.asked()[asked..], asks);
+                assert_eq!(store.state(KEY), None);
+            }
+        }
+        assert_eq!(
+            inline(&carried, &headers).await.word,
+            PaymentVerdict::Verified { satoshis: FEE }
+        );
+
+        // The same bytes under another etag are the bundle it was counted over.
+        let store = MemStore::with(KEY, &first);
+        whole(&store, &short).await;
+        store.put(KEY, &first, "v2");
+        let asked = headers.asked().len();
+        assert_eq!(
+            word(whole(&store, &headers).await),
+            PaymentVerdict::Verified { satoshis: FEE }
+        );
+        assert_eq!(headers.asked()[asked..], [h + 2]);
+    }
+
+    /// A count is held to the roots it covers as well as to the bytes.
+    #[tokio::test]
+    async fn a_saved_count_is_held_to_its_bytes_and_to_its_roots() {
+        let (bytes, ids) = three_roots([HEIGHT, HEIGHT + 1, HEIGHT + 2], FEE);
+        let roots: Vec<(u64, Hash32)> = (u64::from(HEIGHT)..).zip(ids).collect();
+        let good = Rest {
+            bundle: bsv_rs::primitives::sha256(&bytes),
+            roots: roots_digest(&roots[..2]),
+            roots_asked: 2,
+        };
+        let other_bytes = Rest {
+            bundle: [0; 32],
+            ..good.clone()
+        };
+        let other_roots = Rest {
+            roots: roots_digest(&roots[1..]),
+            ..good.clone()
+        };
+        let other_count = Rest {
+            roots_asked: 1,
+            ..good.clone()
+        };
+        let headers = Roots::of(&(HEIGHT..).zip(ids).collect::<Vec<_>>());
+        for (state, asks) in [
+            (good, 1),
+            (other_bytes, 3),
+            (other_roots, 3),
+            (other_count, 3),
+        ] {
+            let store = MemStore::with(KEY, &bytes);
+            store
+                .states
+                .borrow_mut()
+                .insert(state_key(KEY), state.to_binary());
+            let asked = headers.asked().len();
+            assert_eq!(
+                word(whole(&store, &headers).await),
+                PaymentVerdict::Verified { satoshis: FEE }
+            );
+            assert_eq!(headers.asked().len() - asked, asks, "{state:?}");
+        }
+    }
+
+    /// One request's readings are of one bundle: other bytes at the key by the
+    /// second of them, under the same etag, are the source's error, no root is
+    /// asked, and the same request again judges the bytes that are there.
+    #[tokio::test]
+    async fn the_readings_of_one_request_are_of_one_bundle() {
+        let h = HEIGHT;
+        let (first, ids) = three_roots([h, h + 1, h + 2], FEE);
+        let (second, _) = three_roots([h, h + 1, h + 2], FEE - 1);
+        let headers = Roots::of(&(h..).zip(ids).collect::<Vec<_>>());
+        let store = MemStore::with(KEY, &first);
+        // The structure, the subject, then the scripts.
+        *store.then.borrow_mut() = Some((2, second.clone()));
+        let clock = || 0u64;
+        let slices = Slices {
+            time: Slice {
+                clock: &clock,
+                millis: u64::MAX,
+            },
+            lookups: usize::MAX,
+            inputs: u64::MAX,
+            weight: u64::MAX,
+            work_units: work_units_per_input(),
+        };
+        let answer = verify_at_rest(&store, KEY, &terms(), Some(&headers), &slices).await;
+        assert!(matches!(answer, Err(DoorError::Source(_))), "{answer:?}");
+        assert!(headers.asked().is_empty());
+        assert_eq!(
+            whole(&store, &headers).await,
+            AtRest::Done(inline(&second, &headers).await)
+        );
+    }
+
+    /// The object replaced between two requests, at every point the first can
+    /// have stopped at: the answer is one whole read's of the bytes that took
+    /// its place, and every root that read asks is asked after it did.
+    #[tokio::test]
+    async fn an_object_replaced_at_every_stop_has_the_answer_of_its_own_whole_read() {
+        let h = HEIGHT;
+        let (first, ids) = three_roots([h, h + 1, h + 2], FEE);
+        let mut known: Vec<(u32, Hash32)> =
+            (h - 3..).zip(ids.into_iter().cycle()).take(6).collect();
+        known.push((h - 4, [7; 32]));
+        let headers = Roots::of(&known);
+        let mut points = BTreeSet::new();
+        for (says, heights, satoshis) in [
+            ("Verified", [h - 3, h - 2, h - 1], FEE),
+            ("RootMismatch", [h - 4, h + 1, h + 2], FEE),
+            ("RootMismatch", [h, h + 1, h - 4], FEE),
+            ("Underpaid", [h, h + 1, h + 2], FEE - 1),
+        ] {
+            let (second, _) = three_roots(heights, satoshis);
+            assert_eq!(first.len(), second.len());
+            let before = headers.asked().len();
+            let one: Answer = Ok(inline(&second, &headers).await);
+            assert!(format!("{one:?}").contains(says), "{one:?}");
+            let asks = headers.asked()[before..].to_vec();
+            let units = work_units_per_input();
+            for millis in 1.. {
+                let slices = (millis, u64::MAX, 1);
+                let (_, stops) = requests(&first, &headers, &terms(), slices, units).await;
+                for (i, at) in stops.iter().enumerate() {
+                    points.insert((at.phase.name(), at.elements, at.roots_asked));
+                    let mut objects = vec![&first[..]; i + 1];
+                    objects.push(&second);
+                    let before = headers.asked().len();
+                    let (answer, _) =
+                        requests_over(&objects, &headers, &terms(), slices, units).await;
+                    assert_eq!(answer, one, "replaced after {at:?}");
+                    // The first's roots carried so far, then the second's.
+                    let asked = headers.asked()[before + at.roots_asked as usize..].to_vec();
+                    assert_eq!(asked, asks, "replaced after {at:?}");
+                }
+                // The slice outlasts the reading: no later point is left.
+                if stops.iter().all(|at| at.phase == Phase::Roots) {
+                    break;
+                }
+            }
+        }
+        // Each reading after each of its seven elements, and two at the roots.
+        assert_eq!(points.len(), 2 * 7 + 2, "{points:?}");
     }
 
     #[tokio::test]
