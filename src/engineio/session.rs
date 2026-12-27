@@ -4469,11 +4469,14 @@ mod verified_session_tests {
             s.lane_verdict(Some(&frame), NOW),
             Err(LaneRefusal::UnknownSession)
         );
-        assert_eq!(s.lane, Some(lane), "the lane has not moved");
+        assert_eq!(s.lane, Some(lane.clone()), "the lane has not moved");
 
-        // The first identity verifies again and is served again.
+        // The first identity verifies again: it is served again, and a lane
+        // minted for it is in use.
         verify(&mut s, &mut rounds, &a, "n5", &server).await;
         assert!(s.serves_room(&room(&id_a)) && !s.serves_room(&room(&id_b)));
+        assert_eq!(s.lane, None, "no lane held for another was kept");
+        s.lane = Some(lane);
         assert!(s.lane_verdict(Some(&frame), NOW).is_ok());
 
         assert!(body("fn emit_on_session_lane(").contains("s.lane_in_use()"));
