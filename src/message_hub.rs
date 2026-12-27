@@ -440,8 +440,8 @@ struct SocketIoEventBody {
     /// The verified BRC-103 identity_key of the EngineIoSession. Used
     /// for room-ownership checks; same role as `SocketAttachment::identity_key`
     /// on the raw WS path. Trusted because the Engine.IO DO only forwards
-    /// events from sessions whose `SessionAuthState::Authenticated`
-    /// pinned this key.
+    /// events from a verified session (`engineio::auth::verified_session`)
+    /// of this key.
     identity_key: String,
     /// Engine.IO sid of the originating session. Forwarded back to the
     /// EngineIoSession via `outbound[i].sid` (for direct emits) and

@@ -17,9 +17,9 @@
 //!   * Engine.IO `2`/`3` Ping/Pong and `1` Close on polling-POST.
 //!   * Socket.IO `0` CONNECT (replies CONNACK) and `1` DISCONNECT.
 //!   * Socket.IO `2` EVENT — including `authMessage` (handshake in the
-//!     Worker, verified-state handoff and General selection in the sid DO) and post-auth events like
-//!     `joinRoom` / `sendMessage` (forwarded to `MessageHub` via the
-//!     existing `/internal/socketio-event` endpoint).
+//!     Worker, round handoff and General selection in the sid DO) and the events its signed
+//!     Generals carry, like `joinRoom` / `sendMessage` (forwarded to `MessageHub` via the
+//!     existing `/internal/socketio-event` endpoint). A plain event acts for no identity.
 //!   * Polling-GET long-poll on the KV queue.
 //!
 //! The per-sid `EngineIoSession` DO persists completed auth rounds before
@@ -34,7 +34,7 @@
 //! | Key | Type | Meaning |
 //! |---|---|---|
 //! | `sio:auth:{sid}` | JSON `SessionAuthState` | BRC-103 state |
-//! | `sio:identity:{sid}` | string | Verified identity key |
+//! | `sio:identity:{sid}` | string | The selected round's identity key |
 //! | `sio:queue:{sid}` | JSON `Vec<String>` | Encoded Engine.IO packets awaiting polling-GET drain |
 //! | `sio:connected:{sid}` | string `"1"` | Whether Socket.IO CONNECT has completed |
 //! | `sio:closed:{sid}` | string `"1"` | Whether the session is closed |
@@ -275,9 +275,8 @@ async fn drain_queue(kv: &KvStore, sid: &str, ttl: u64) -> Vec<String> {
 /// sitting never expires mid-game while an idle session still ages out on
 /// schedule. Call sites are the REAL traffic producers (review round-B
 /// 2026-07-10: the AuthSocket client wraps every post-auth emit in an
-/// `authMessage` General, so the raw-EVENT path alone never fires):
+/// `authMessage` General):
 ///   • `handle_authmessage` `AuthenticatedGeneral` — every wrapped client emit;
-///   • `handle_socketio_event` non-auth path — unwrapped/legacy events;
 ///   • `touch_session_if_due` from the polling GET — a connected-but-quiet
 ///     session's long-poll (EIO v4 heartbeats are server→client, so a Ping
 ///     never arrives from a real polling client; round-2B F2).
@@ -482,7 +481,6 @@ async fn handle_socketio_event(
     data: &[Value],
     received_at_ms: u64,
 ) {
-    let ttl = sio_ttl(env);
     let event_name = match data.first().and_then(|v| v.as_str()) {
         Some(n) => n.to_string(),
         None => {
@@ -507,49 +505,79 @@ async fn handle_socketio_event(
         return;
     }
 
-    // Non-authMessage events require an authenticated session. The
-    // legacy DO drops these silently — we match that behaviour.
-    let auth = load_auth_state(kv, sid).await;
-    // message box #44: the attach is answered only on the WebSocket (the
-    // `EngineIoSession` DO); one that rides polling is never answered here. An
-    // unauthenticated one is dropped (nothing sent); an authenticated one is
-    // forwarded to the hub, which knows no such event, and the client gets
-    // what the hub answered (`messageFailed`): its line is written after the
-    // forward, naming what was enqueued, so `ms` covers the forward. The wire
-    // is unchanged.
-    let is_attach = event_name == crate::session_lane::ATTACH_EVENT;
-    let attach_seat = data.get(1).and_then(crate::session_lane::attach_seat);
-    let attach_end_line = |end: AttachEnd| {
+    // Every event that acts is carried in a signed `authMessage`. A plain event
+    // is acted on for no identity, whatever the session's state, as
+    // `EngineIoSession::dispatch_socketio` drops one on the WebSocket.
+    //
+    // The session lane's two events are served on the WebSocket alone. Over
+    // polling, after a handshake, each is answered `messageFailed` on the
+    // sender's own session (`answer_lane_event`); before one, nothing is sent.
+    // message box #44: the attach's line names what was enqueued.
+    if event_name == crate::session_lane::ATTACH_EVENT {
+        let auth = load_auth_state(kv, sid).await;
+        let end = if auth.is_authenticated() {
+            polling_attach_end(&answer_lane_event(env, kv, sid, &auth, &event_name).await)
+        } else {
+            AttachEnd::Dropped("polling-unauthenticated")
+        };
+        let seat = data.get(1).and_then(crate::session_lane::attach_seat);
         let elapsed = Date::now().as_millis().saturating_sub(received_at_ms);
-        let (level, line) = attach_line(&end, attach_seat.as_deref(), sid, elapsed);
-        match level {
-            LineLevel::Warn => console_warn!("{line}"),
-            LineLevel::Info => console_log!("{line}"),
-            LineLevel::Debug => console_debug!("{line}"),
+        let (level, line) = attach_line(&end, seat.as_deref(), sid, elapsed);
+        write_line(level, &line);
+        return;
+    }
+    if event_name == crate::session_lane::INBOUND_EVENT {
+        let auth = load_auth_state(kv, sid).await;
+        if auth.is_authenticated() {
+            answer_lane_event(env, kv, sid, &auth, &event_name).await;
+            return;
         }
-    };
-    if is_attach && !auth.is_authenticated() {
-        attach_end_line(AttachEnd::Dropped("polling-unauthenticated"));
-        return;
     }
-    if !auth.is_authenticated() {
-        console_log!("SIOW: dropping non-auth event '{event_name}' on unauthenticated sid={sid}");
-        return;
-    }
-    // H5: real traffic keeps a live session's KV entries fresh (lazy —
-    // at most one refresh per ttl/2; see touch_session).
-    touch_session(kv, sid, &auth, ttl).await;
+    console_log!("SIOW: raw EVENT '{event_name}' sid={sid} — dropping (use authMessage)");
+}
 
-    // Forward to MessageHub. Returned outbound events are wrapped as
-    // signed Generals and enqueued for polling-GET drain.
-    let enqueued = forward_and_enqueue(env, kv, sid, &auth, &event_name, data, ttl).await;
-    if is_attach {
-        attach_end_line(polling_attach_end(&enqueued));
+/// The answer to a session attach or a session message over polling: the event
+/// and the body the hub gives an event it does not serve. PURE.
+fn lane_event_answer(event_name: &str) -> (&'static str, Value) {
+    (
+        "messageFailed",
+        json!({ "reason": format!("unknown event: {event_name}") }),
+    )
+}
+
+/// Answer a session attach or a session message over polling on the sender's
+/// own session; the names enqueued. The reply is all there is: it acts for no
+/// identity, and no hub hears of it.
+async fn answer_lane_event(
+    env: &Env,
+    kv: &KvStore,
+    sid: &str,
+    auth: &SessionAuthState,
+    event_name: &str,
+) -> Vec<String> {
+    let (name, body) = lane_event_answer(event_name);
+    let general = env
+        .secret("SERVER_PRIVATE_KEY")
+        .map_err(|e| e.to_string())
+        .and_then(|key| make_wallet(&key.to_string()))
+        .and_then(|wallet| {
+            build_outbound_general(encode_event_payload(name, &body), auth, &wallet)
+        });
+    match general {
+        Ok(general) => {
+            let frame = encode_outbound_authmessage(&general);
+            append_to_queue(kv, sid, frame, sio_ttl(env)).await;
+            vec![name.to_string()]
+        }
+        Err(e) => {
+            console_log!("SIOW: build General '{name}' sid={sid}: {e}");
+            Vec::new()
+        }
     }
 }
 
-/// What a forwarded attach on polling got, named by what was enqueued for the
-/// client (message box #44). PURE.
+/// The end of an attach on polling after a handshake, named by what was enqueued
+/// for the client (message box #44). PURE.
 fn polling_attach_end(enqueued: &[String]) -> AttachEnd {
     match enqueued.first() {
         None => AttachEnd::Dropped("polling-authenticated.nothing-enqueued"),
@@ -558,56 +586,6 @@ fn polling_attach_end(enqueued: &[String]) -> AttachEnd {
         }
         Some(n) => AttachEnd::Refused(format!("polling-authenticated.{n}")),
     }
-}
-
-/// Forward one event to the identity's MessageHub and enqueue its outbound
-/// events as signed Generals for the polling GET; the names enqueued.
-async fn forward_and_enqueue(
-    env: &Env,
-    kv: &KvStore,
-    sid: &str,
-    auth: &SessionAuthState,
-    event_name: &str,
-    data: &[Value],
-    ttl: u64,
-) -> Vec<String> {
-    let mut enqueued = Vec::new();
-    let identity = match auth.verified_identity_key() {
-        Some(s) => s.to_string(),
-        None => return enqueued,
-    };
-    let event_data = data.get(1).cloned().unwrap_or(Value::Null);
-    let outbound = forward_event_to_message_hub(env, &identity, sid, event_name, &event_data).await;
-
-    let server_key = match env.secret("SERVER_PRIVATE_KEY") {
-        Ok(s) => s.to_string(),
-        Err(e) => {
-            console_log!("SIOW: SERVER_PRIVATE_KEY sid={sid}: {e}");
-            return enqueued;
-        }
-    };
-    let wallet = match make_wallet(&server_key) {
-        Ok(w) => w,
-        Err(e) => {
-            console_log!("SIOW: make_wallet sid={sid}: {e}");
-            return enqueued;
-        }
-    };
-    for (out_name, out_data) in outbound {
-        let final_name = authsocket_event_name(&out_name, &out_data);
-        let payload = encode_event_payload(&final_name, &out_data);
-        match build_outbound_general(payload, auth, &wallet) {
-            Ok(general) => {
-                let frame = encode_outbound_authmessage(&general);
-                append_to_queue(kv, sid, frame, ttl).await;
-                enqueued.push(out_name.clone());
-            }
-            Err(e) => {
-                console_log!("SIOW: build General '{out_name}' sid={sid}: {e}");
-            }
-        }
-    }
-    enqueued
 }
 
 // ===========================================================================
@@ -887,6 +865,19 @@ mod entry_line_witness {
     }
 
     #[test]
+    fn a_session_attach_and_a_session_message_over_polling_are_answered_as_before() {
+        for event in ["sessionAttach", "sessionMessage"] {
+            assert_eq!(
+                lane_event_answer(event),
+                (
+                    "messageFailed",
+                    json!({ "reason": format!("unknown event: {event}") })
+                )
+            );
+        }
+    }
+
+    #[test]
     fn a_polling_attach_is_named_by_what_the_client_got() {
         assert_eq!(
             polling_attach_end(&["messageFailed".to_string()]),
@@ -955,7 +946,7 @@ async fn handle_authmessage(env: &Env, kv: &KvStore, sid: &str, nsp: &str, arg: 
         }
     };
 
-    // The Worker completes the InitialRequest, then hands its verified
+    // The Worker completes the InitialRequest, then hands the round's
     // state directly to the sid DO. Generals use that same authority to
     // select a completed round; a stale KV nonce is never consulted.
     let local = if arg.get("messageType").and_then(Value::as_str) == Some("initialRequest") {

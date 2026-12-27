@@ -58,8 +58,11 @@ WS Upgrade   → lib.rs (/ws) → BRC-31 auth on upgrade
              ├─ handshake (no sid)           → Worker: 0{...} packet (stateless)
              ├─ polling-POST / polling-GET   → socketio_worker.rs
              │      ├─ Engine.IO Ping/Pong, Socket.IO CONNECT/CONNACK
-             │      ├─ authMessage events    → engineio::auth (BRC-103 in Worker)
-             │      └─ joinRoom/sendMessage  → MessageHub /internal/socketio-event
+             │      ├─ authMessage events    → engineio::auth (BRC-103 in Worker);
+             │      │    joinRoom/sendMessage in a signed General
+             │      │                        → MessageHub /internal/socketio-event
+             │      └─ any plain event       → acts for no identity, as on the WebSocket
+             │           (sessionAttach/sessionMessage: answered messageFailed)
              │      State stored in KV (AUTH_SESSIONS, sio: prefix).
              └─ WS upgrade (transport=websocket)
                     → EngineIoSession DO (per-sid)
