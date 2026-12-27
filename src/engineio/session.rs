@@ -69,6 +69,10 @@ const POLLING_LONG_POLL_MS: u64 = 25_000;
 /// Internal poll interval inside the long-poll loop.
 const POLLING_TICK_MS: u64 = 25;
 
+/// The sid DO's durable name of the round a signed message has verified on
+/// (0.8.14), beside `auth-rounds`: the upgrade reads both.
+const VERIFIED_ROUND_KEY: &str = "auth-verified-round";
+
 /// Engine.IO heartbeat parameters. Mirrors the reference socket.io
 /// Node server defaults so an unmodified `socket.io-client@4.x` accepts
 /// our handshake without tweaks.
@@ -139,10 +143,12 @@ struct SessionState {
     /// Whether the session has been closed (received Close packet or
     /// explicit DISCONNECT). Future polls return immediately.
     closed: bool,
-    /// BRC-103 auth state for this session (Phase B). Phase C reads
-    /// `verified_identity_key()` to route post-auth events to
-    /// `MessageHub`.
+    /// BRC-103 auth state for this session (Phase B): the selected round.
+    /// What the session acts and is served as is `verified_session()`.
     auth: SessionAuthState,
+    /// The round a signed message, or a proven attach, has verified on
+    /// (`auth::verified_session`).
+    verified_round: Option<String>,
     /// Rooms this session has explicitly joined via `joinRoom`. Mirrors
     /// the raw-WS `SocketAttachment.joined_rooms` so we can persist
     /// across hibernation and (future) filter incoming broadcasts on
@@ -193,6 +199,7 @@ impl SessionState {
             queue: VecDeque::new(),
             closed: false,
             auth: SessionAuthState::default(),
+            verified_round: None,
             joined_rooms: Vec::new(),
             authenticated_emitted: false,
             awaiting_pong_since_ms: None,
@@ -216,6 +223,7 @@ impl SessionState {
             queue: VecDeque::new(),
             closed: false,
             auth: att.auth.clone(),
+            verified_round: att.verified_round.clone(),
             joined_rooms: att.joined_rooms.clone(),
             authenticated_emitted: att.authenticated_emitted,
             awaiting_pong_since_ms: att.awaiting_pong_since_ms,
@@ -235,6 +243,7 @@ impl SessionState {
             connected: self.connected,
             transport: self.transport,
             auth: self.auth.clone(),
+            verified_round: self.verified_round.clone(),
             joined_rooms: self.joined_rooms.clone(),
             authenticated_emitted: self.authenticated_emitted,
             awaiting_pong_since_ms: self.awaiting_pong_since_ms,
@@ -248,6 +257,39 @@ impl SessionState {
             registry_refreshed_at_ms: self.registry_refreshed_at_ms,
             lane: self.lane.clone(),
             attach_attempted: self.attach_attempted,
+        }
+    }
+
+    /// The session this connection acts and is served as (0.8.14): `None`
+    /// until a signed message has verified on the selected round.
+    fn verified_session(&self) -> Option<&SessionAuthState> {
+        auth::verified_session(&self.auth, self.verified_round.as_deref())
+    }
+
+    /// Take the selected round, and the round a signed message verified on
+    /// where there is one.
+    fn take_round(&mut self, current: SessionAuthState, verified_round: Option<String>) {
+        self.auth = current;
+        if verified_round.is_some() {
+            self.verified_round = verified_round;
+        }
+        if self.auth.is_authenticated() {
+            self.connected = true;
+        }
+    }
+
+    /// The lane's verdict on one inbound frame. A lane serves a verified
+    /// session: on any other the frame names no session.
+    fn lane_verdict(
+        &mut self,
+        frame: Option<&LaneFrame>,
+        now_ms: u64,
+    ) -> std::result::Result<(String, String), LaneRefusal> {
+        let verified = self.verified_session().is_some();
+        match (frame, self.lane.as_mut()) {
+            (None, _) => Err(LaneRefusal::Malformed),
+            (Some(f), Some(lane)) if verified => lane.verify_inbound(f, now_ms),
+            (Some(_), _) => Err(LaneRefusal::UnknownSession),
         }
     }
 
@@ -277,6 +319,8 @@ impl SessionState {
 ///   * `auth` — Full BRC-103 `SessionAuthState`. Loses the verified
 ///     `peer_identity_key` and signing nonces if not persisted, breaking
 ///     every signed General we emit afterwards.
+///   * `verified_round` — The round a signed message has verified on. An
+///     attachment without it serves nobody until the next one verifies.
 ///   * `joined_rooms` — Used by future broadcast-side filtering; persisted
 ///     here for parity with the raw-WS path's `SocketAttachment.joined_rooms`.
 ///   * `authenticated_emitted` — Phase B's deferred-emit flag. Without
@@ -302,6 +346,9 @@ struct WsAttachment {
     transport: Transport,
     #[serde(default)]
     auth: SessionAuthState,
+    /// See `SessionState::verified_round` (0.8.14).
+    #[serde(default)]
+    verified_round: Option<String>,
     #[serde(default)]
     joined_rooms: Vec<String>,
     #[serde(default)]
@@ -336,6 +383,14 @@ struct WsAttachment {
     /// See `SessionState::attach_attempted` (0.3.22).
     #[serde(default)]
     attach_attempted: bool,
+}
+
+impl WsAttachment {
+    /// See `SessionState::verified_session`: the same rule for the heartbeat,
+    /// which reads the attachment.
+    fn verified_session(&self) -> Option<&SessionAuthState> {
+        auth::verified_session(&self.auth, self.verified_round.as_deref())
+    }
 }
 
 /// Record a `joinRoom` / `leaveRoom` in the SESSION's own room list — the list
@@ -938,8 +993,14 @@ impl DurableObject for EngineIoSession {
                         Ok(()) => {
                             // 0.6.2: the hub lease, judged from the previous
                             // ping before it is overwritten (no new state).
+                            // The lease and the registry are the verified
+                            // identity's (0.8.14).
+                            let verified = att
+                                .verified_session()
+                                .and_then(|s| s.verified_identity_key())
+                                .map(str::to_string);
                             let lease = hub_lease_renewal_due(now, att.last_ping_at_ms)
-                                .then(|| att.auth.verified_identity_key().map(str::to_string))
+                                .then(|| verified.clone())
                                 .flatten();
                             att.awaiting_pong_since_ms = Some(now);
                             att.last_ping_at_ms = Some(now);
@@ -954,7 +1015,7 @@ impl DurableObject for EngineIoSession {
                                 && registry_refresh_due(now, att.registry_refreshed_at_ms)
                             {
                                 att.registry_refreshed_at_ms = Some(now);
-                                refresh = att.auth.verified_identity_key().map(str::to_string);
+                                refresh = verified;
                             }
                             // PERSIST FIRST, REFRESH AFTER (LOW run 12, 2026-09-03):
                             // the registry refresh is an `await` into another DO,
@@ -1220,7 +1281,7 @@ impl EngineIoSession {
                 rounds: Vec::new(),
             });
         let outcome = if let Some(state) = completed {
-            // The protected DO endpoint receives only this Worker's verified
+            // The protected DO endpoint receives only this Worker's own
             // InitialResponse state, before it enqueues that response.
             if !state.is_authenticated() {
                 return Err(Error::RustError("incomplete auth handoff".into()));
@@ -1231,11 +1292,22 @@ impl EngineIoSession {
             auth::advance_auth_rounds(arg, &mut rounds.current, &mut rounds.rounds, &wallet).await
         };
         self.state.storage().put("auth-rounds", &rounds).await?;
+        // The round this message verified on (a signed General alone), kept
+        // for the upgrade; one write per round.
+        let verified_round = auth::round_verified(&outcome, &rounds.current);
+        let held = self
+            .inner
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.verified_round.clone());
+        if verified_round.is_some() && verified_round != held {
+            self.state
+                .storage()
+                .put(VERIFIED_ROUND_KEY, &verified_round)
+                .await?;
+        }
         if let Some(state) = self.inner.borrow_mut().as_mut() {
-            state.auth = rounds.current.clone();
-            if state.auth.is_authenticated() {
-                state.connected = true;
-            }
+            state.take_round(rounds.current.clone(), verified_round);
         }
         self.persist_to_ws_attachment();
         Ok((outcome, rounds.current))
@@ -1271,9 +1343,13 @@ impl EngineIoSession {
             crate::socketio_worker::load_auth_state_public(&self.env, &sid).await
         };
         if kv_auth.is_authenticated() {
+            let verified_round = self
+                .state
+                .storage()
+                .get::<String>(VERIFIED_ROUND_KEY)
+                .await?;
             if let Some(state) = self.inner.borrow_mut().as_mut() {
-                state.auth = kv_auth;
-                state.connected = true;
+                state.take_round(kv_auth, verified_round);
             }
         }
 
@@ -1640,11 +1716,12 @@ impl EngineIoSession {
                         Some(s) => s,
                         None => return,
                     };
+                    let verified = s.verified_session().cloned();
                     if s.authenticated_emitted {
-                        (false, Some(s.auth.clone()))
+                        (false, verified)
                     } else {
                         s.authenticated_emitted = true;
-                        (true, Some(s.auth.clone()))
+                        (true, verified)
                     }
                 };
                 // Persist the once-only `authenticated_emitted` flag so
@@ -1991,11 +2068,7 @@ impl EngineIoSession {
             let Some(s) = guard.as_mut() else {
                 return;
             };
-            let verdict = match (&frame, s.lane.as_mut()) {
-                (None, _) => Err(LaneRefusal::Malformed),
-                (Some(_), None) => Err(LaneRefusal::UnknownSession),
-                (Some(f), Some(lane)) => lane.verify_inbound(f, now),
-            };
+            let verdict = s.lane_verdict(frame.as_ref(), now);
             (verdict, s.auth.clone(), s.sid.clone())
         };
         let identity_key = snap_state
@@ -2361,8 +2434,8 @@ impl EngineIoSession {
                 None => return,
             };
             let identity_key = s
-                .auth
-                .verified_identity_key()
+                .verified_session()
+                .and_then(|a| a.verified_identity_key())
                 .map(String::from)
                 .unwrap_or_default();
             // bsv-low W-B (D10): the lane dies with its socket. Taken here,
@@ -2471,8 +2544,8 @@ impl EngineIoSession {
 
     /// `/internal/socketio-broadcast` — receive a broadcast push from
     /// the per-identity MessageHub and emit it to this session as a
-    /// signed `sendMessage` General. The session must be authenticated
-    /// (otherwise we can't sign); if not, drop the broadcast and
+    /// signed `sendMessage` General. The session must be a verified one
+    /// (`SessionState::verified_session`); if not, drop the broadcast and
     /// return 200 so the hub doesn't keep retrying.
     async fn handle_socketio_broadcast(&self, req: &mut Request) -> Result<Response> {
         let t_in = Date::now().as_millis();
@@ -2557,11 +2630,11 @@ impl EngineIoSession {
                     return Response::from_json(&json!({ "delivered": 0, "reason": "no session" }));
                 }
             };
-            s.auth.clone()
+            s.verified_session().cloned()
         };
-        if !snap_state.is_authenticated() {
+        let Some(snap_state) = snap_state else {
             return Response::from_json(&json!({ "delivered": 0, "reason": "unauthenticated" }));
-        }
+        };
 
         let server_key = match self.env.secret("SERVER_PRIVATE_KEY") {
             Ok(s) => s.to_string(),
@@ -2681,8 +2754,8 @@ impl EngineIoSession {
         // handshake) and, since 0.3.22 (bsv-low #443 step 4), `sessionAttach`
         // (dispatched before the CONNECT guard for exactly the wake case), so
         // `auth.is_authenticated()` with `connected=false` is a legitimate
-        // state, not a contradiction. Accepting either flag stays safe: only
-        // a verified handshake or a hub-verified attach sets Authenticated.
+        // state, not a contradiction. Passing this guard serves no identity:
+        // that is `verified_session`, read where the session acts.
         self.inner
             .borrow()
             .as_ref()
@@ -2880,6 +2953,9 @@ impl AttachPort for DoAttachPort<'_> {
             None => AttachCommit::NoSession,
             Some(s) if s.auth.is_authenticated() => AttachCommit::Lost,
             Some(s) => {
+                // The hub verified the attach's keyed proof: this round is
+                // verified as a signed General verifies one.
+                s.verified_round = state.round().map(String::from);
                 s.auth = state;
                 s.authenticated_emitted = true;
                 s.lane = Some(lane);
@@ -3835,5 +3911,311 @@ mod attach_structure_tests {
             "dispatched after the authMessage branch and BEFORE the CONNECT guard (a wake rehydrates connected=false; an attaching socket is not yet authenticated)"
         );
         assert!(dispatch.contains("dispatch_session_attach(&arg, &nsp, ws_for_response)"));
+    }
+}
+
+/// THE RULE (0.8.14): a session acts as an identity, and is served as one, only
+/// once a signed message of that identity's key has verified on it. The state is
+/// driven through the relay's own handshake (`auth::advance_auth_rounds`) and
+/// `SessionState`; the DO's handlers, which no host test can mount, are read at
+/// their source for the one gate they share, `verified_session`.
+#[cfg(test)]
+mod verified_session_tests {
+    use super::*;
+    use crate::engineio::auth::{
+        advance_auth_rounds, round_verified, wallet_identity_key, AuthRoundState,
+    };
+    use bsv_rs::auth::types::{AuthMessage, MessageType};
+    use bsv_rs::wallet::ProtoWallet;
+
+    const NOW: u64 = 1_757_000_000_000;
+
+    fn wallet(byte: &str) -> ProtoWallet {
+        make_wallet(&byte.repeat(32)).unwrap()
+    }
+
+    fn identity(wallet: &ProtoWallet) -> String {
+        wallet_identity_key(wallet).unwrap().to_hex()
+    }
+
+    /// One auth message through the relay's rounds and onto the session, as
+    /// `EngineIoSession::auth_round` takes it.
+    async fn take(
+        s: &mut SessionState,
+        rounds: &mut AuthRoundState,
+        msg: &Value,
+        server: &ProtoWallet,
+    ) -> AuthOutcome {
+        let outcome =
+            advance_auth_rounds(msg, &mut rounds.current, &mut rounds.rounds, server).await;
+        let verified = round_verified(&outcome, &rounds.current);
+        s.take_round(rounds.current.clone(), verified);
+        outcome
+    }
+
+    fn initial(client: &ProtoWallet, nonce: &str) -> Value {
+        let mut msg = AuthMessage::new(
+            MessageType::InitialRequest,
+            wallet_identity_key(client).unwrap(),
+        );
+        msg.initial_nonce = Some(nonce.to_string());
+        serde_json::to_value(msg).unwrap()
+    }
+
+    /// The client's signed General on the round `selected`.
+    fn general(selected: &SessionAuthState, client: &ProtoWallet, server: &ProtoWallet) -> Value {
+        let SessionAuthState::Authenticated {
+            server_session_nonce,
+            peer_nonce,
+            ..
+        } = selected.clone()
+        else {
+            panic!("a handshake round");
+        };
+        let peer = SessionAuthState::Authenticated {
+            server_session_nonce: peer_nonce,
+            peer_nonce: server_session_nonce,
+            peer_identity_key: identity(server),
+        };
+        build_outbound_general(encode_event_payload("joinRoom", &json!("r")), &peer, client)
+            .unwrap()
+    }
+
+    fn served_as(s: &SessionState) -> Option<String> {
+        s.verified_session()
+            .and_then(|a| a.verified_identity_key())
+            .map(str::to_string)
+    }
+
+    fn code() -> &'static str {
+        let src = include_str!("session.rs");
+        &src[..src.find("#[cfg(test)]").unwrap()]
+    }
+
+    /// The text of the fn starting at `head`, to the brace that closes it.
+    fn body(head: &str) -> &'static str {
+        let src = code();
+        let at = src
+            .find(head)
+            .unwrap_or_else(|| panic!("`{head}` is absent"));
+        let rest = &src[at..];
+        &rest[..rest.find("\n    }\n").unwrap_or(rest.len())]
+    }
+
+    #[tokio::test]
+    async fn a_session_that_has_verified_no_signed_message_is_served_as_nobody() {
+        let (server, client) = (wallet("11"), wallet("22"));
+        let mut s = SessionState::new("sid".into());
+        let mut rounds = AuthRoundState::default();
+        assert_eq!(served_as(&s), None);
+
+        let outcome = take(&mut s, &mut rounds, &initial(&client, "n1"), &server).await;
+        assert!(matches!(outcome, AuthOutcome::Outbound(_)));
+        assert!(s.auth.is_authenticated(), "the round is selected");
+        assert_eq!(served_as(&s), None, "after the first message");
+        let att = s.to_attachment();
+        assert!(att.verified_session().is_none(), "the heartbeat reads none");
+        assert_eq!(served_as(&SessionState::from_attachment(&att)), None);
+
+        let signed = general(&rounds.current, &client, &server);
+        let mut altered = signed.clone();
+        altered["payload"] = json!([0]);
+        let outcome = take(&mut s, &mut rounds, &altered, &server).await;
+        assert!(matches!(outcome, AuthOutcome::Error(_)));
+        assert_eq!(served_as(&s), None, "after a signature that is not valid");
+
+        let outcome = take(&mut s, &mut rounds, &signed, &server).await;
+        assert!(matches!(outcome, AuthOutcome::AuthenticatedGeneral { .. }));
+        assert_eq!(served_as(&s), Some(identity(&client)), "once one verified");
+
+        // Kept through a wake: the attachment, by its JSON, carries it.
+        let json = serde_json::to_string(&s.to_attachment()).unwrap();
+        let att: WsAttachment = serde_json::from_str(&json).unwrap();
+        assert!(att.verified_session().is_some());
+        assert_eq!(
+            served_as(&SessionState::from_attachment(&att)),
+            Some(identity(&client))
+        );
+        // An attachment that names no verified round serves nobody.
+        let mut without: Value = serde_json::from_str(&json).unwrap();
+        without.as_object_mut().unwrap().remove("verified_round");
+        let att: WsAttachment = serde_json::from_value(without).unwrap();
+        assert_eq!(served_as(&SessionState::from_attachment(&att)), None);
+    }
+
+    /// The upgrade in the middle of a session: the selected round and the round
+    /// the signed message verified on are both durable, and the socket's DO
+    /// takes both, in a fresh instance as in the same one.
+    #[tokio::test]
+    async fn an_upgrade_keeps_what_a_signed_message_verified_on_polling() {
+        let (server, client) = (wallet("11"), wallet("22"));
+        let mut polling = SessionState::new("sid".into());
+        let mut rounds = AuthRoundState::default();
+        take(&mut polling, &mut rounds, &initial(&client, "n1"), &server).await;
+        let mut upgraded = SessionState::new("sid".into());
+        upgraded.take_round(rounds.current.clone(), polling.verified_round.clone());
+        assert!(upgraded.connected);
+        assert_eq!(served_as(&upgraded), None);
+
+        let signed = general(&rounds.current, &client, &server);
+        take(&mut polling, &mut rounds, &signed, &server).await;
+        let mut upgraded = SessionState::new("sid".into());
+        upgraded.take_round(rounds.current.clone(), polling.verified_round.clone());
+        assert_eq!(served_as(&upgraded), Some(identity(&client)));
+
+        // A further handshake message leaves the verified round selected.
+        take(&mut polling, &mut rounds, &initial(&client, "n2"), &server).await;
+        assert_eq!(served_as(&polling), Some(identity(&client)));
+
+        let round = body("async fn auth_round(");
+        assert!(round.contains("auth::round_verified(&outcome, &rounds.current)"));
+        assert!(round.contains(".put(VERIFIED_ROUND_KEY, &verified_round)"));
+        let upgrade = body("async fn handle_ws_upgrade(");
+        assert!(upgrade.contains(".get::<String>(VERIFIED_ROUND_KEY)"));
+        assert!(upgrade.contains("state.take_round(kv_auth, verified_round);"));
+        assert_eq!(
+            code().matches(".auth = ").count(),
+            2,
+            "a round is selected in `take_round` and by a proven attach alone"
+        );
+    }
+
+    #[test]
+    fn on_websocket_a_live_message_is_sent_to_a_verified_session_alone() {
+        let push = body("async fn handle_socketio_broadcast(");
+        let gate = push
+            .find("s.verified_session().cloned()")
+            .expect("the verified session");
+        let nobody = push
+            .find("\"reason\": \"unauthenticated\"")
+            .expect("nothing is delivered to any other");
+        let sent = push.find("self.emit_on_session_lane(").expect("the push");
+        assert!(gate < nobody && nobody < sent);
+        // A session is registered for live messages in the signed General's arm.
+        assert_eq!(code().matches("self.register_with_message_hub(").count(), 1);
+        let auth = body("async fn dispatch_auth_message(");
+        let arm = auth
+            .find("AuthOutcome::AuthenticatedGeneral { payload } => {")
+            .expect("the signed General's arm");
+        let gate = auth
+            .find("s.verified_session().cloned()")
+            .expect("the verified session");
+        let registered = auth
+            .find("self.register_with_message_hub(&identity_key)")
+            .expect("the registration");
+        assert!(arm < gate && gate < registered);
+    }
+
+    /// A send on the session lane is the verified identity's: the lane takes a
+    /// frame for the session a signed message verified, and for no other.
+    #[tokio::test]
+    async fn on_websocket_a_message_is_sent_as_the_verified_identity_alone() {
+        let (server, client, other) = (wallet("11"), wallet("22"), wallet("33"));
+        let mut s = SessionState::new("sid".into());
+        let mut rounds = AuthRoundState::default();
+        take(&mut s, &mut rounds, &initial(&client, "n1"), &server).await;
+        let (lane, _) = SessionLane::mint(&identity(&client), "c", "s", &[7u8; 64], NOW, "ask");
+        s.lane = Some(lane.clone());
+        // The client's side of the lane seals with the same key and names it.
+        let mut peer = lane.clone();
+        let mut frame = peer.seal_outbound("sendMessage", "{}", NOW).unwrap();
+        frame.s = Some(lane.id.clone());
+
+        assert_eq!(
+            s.lane_verdict(Some(&frame), NOW),
+            Err(LaneRefusal::UnknownSession),
+            "no signed message has verified"
+        );
+        assert_eq!(s.lane, Some(lane.clone()), "the lane has not moved");
+        assert_eq!(s.lane_verdict(None, NOW), Err(LaneRefusal::Malformed));
+
+        let signed = general(&rounds.current, &client, &server);
+        take(&mut s, &mut rounds, &signed, &server).await;
+        let verified = s.auth.clone();
+
+        let mut another = AuthRoundState::default();
+        let msg = initial(&other, "n2");
+        advance_auth_rounds(&msg, &mut another.current, &mut another.rounds, &server).await;
+        s.take_round(another.current, None);
+        assert_eq!(served_as(&s), None, "verified on its own round alone");
+        assert_eq!(
+            s.lane_verdict(Some(&frame), NOW),
+            Err(LaneRefusal::UnknownSession)
+        );
+
+        s.take_round(verified, None);
+        assert_eq!(
+            s.lane_verdict(Some(&frame), NOW),
+            Ok(("sendMessage".to_string(), "{}".to_string()))
+        );
+        assert!(body("async fn dispatch_session_message(")
+            .contains("s.lane_verdict(frame.as_ref(), now)"));
+    }
+
+    /// The hub charges the budget and applies a permission in the send it is
+    /// forwarded: the two forwards are the signed General's and the lane's.
+    #[test]
+    fn on_websocket_a_budget_and_a_permission_are_used_for_the_verified_identity_alone() {
+        assert_eq!(
+            code().matches("/internal/socketio-event\"").count(),
+            1,
+            "one way to the hub's events"
+        );
+        assert_eq!(
+            code()
+                .matches(".forward_event_to_message_hub(&identity_key")
+                .count(),
+            2
+        );
+        for (head, gate) in [
+            (
+                "async fn dispatch_auth_message(",
+                "s.verified_session().cloned()",
+            ),
+            (
+                "async fn dispatch_session_message(",
+                "s.lane_verdict(frame.as_ref(), now)",
+            ),
+        ] {
+            let b = body(head);
+            let gate = b.find(gate).unwrap_or_else(|| panic!("{head} {gate}"));
+            let forward = b
+                .find(".forward_event_to_message_hub(&identity_key")
+                .unwrap_or_else(|| panic!("{head} the forward"));
+            assert!(gate < forward, "{head}");
+        }
+    }
+
+    /// A join is an event like a send; the other three ways presence and the
+    /// registries hear of a session read the verified session too.
+    #[test]
+    fn on_websocket_presence_is_told_for_a_verified_session_alone() {
+        let left = body("async fn unregister_with_message_hub(");
+        let gate = left.find(".verified_session()").expect("the verified one");
+        let told = left.find("self.post_registration(").expect("the departure");
+        assert!(gate < told);
+        assert!(!left.contains(".auth"), "no other reading of the session");
+
+        let beat = body("async fn alarm(");
+        let gate = beat.find(".verified_session()").expect("the verified one");
+        let registry = beat.find("register_identity(").expect("the registry");
+        let lease = beat.find("self.renew_hub_lease(").expect("the lease");
+        assert!(gate < registry && gate < lease);
+        assert!(
+            !beat.contains("att.auth"),
+            "no other reading of the session"
+        );
+    }
+
+    /// The attach's keyed proof, judged by the identity's hub, verifies its
+    /// round in the step that selects it.
+    #[test]
+    fn a_proven_attach_verifies_its_own_round() {
+        let commit = body("fn commit(&self, state: SessionAuthState");
+        let verified = commit
+            .find("s.verified_round = state.round().map(String::from);")
+            .expect("the round verified");
+        let selected = commit.find("s.auth = state;").expect("the round selected");
+        assert!(verified < selected);
     }
 }
