@@ -88,22 +88,22 @@ fn a_frame_the_do_cannot_read_leaves_the_line() {
 fn the_worker_s_attach_and_entry_exits_leave_their_line() {
     let worker = src("socketio_worker.rs");
     let ev = body(&worker, "async fn handle_socketio_event(", "\n}\n");
-    let unauth = ev
-        .find("if is_attach && !auth.is_authenticated() {")
-        .expect("an attach over polling, unauthenticated");
-    assert!(
-        ev[unauth..].contains("attach_end_line(AttachEnd::Dropped(\"polling-unauthenticated\"));")
-    );
-    let fwd = ev
-        .find("forward_and_enqueue(")
-        .expect("the authenticated forward");
-    let after = ev
-        .find("attach_end_line(polling_attach_end(&enqueued));")
-        .expect("the forwarded attach's line");
-    assert!(
-        fwd < after,
-        "the line follows the forward, so `ms` covers it"
-    );
+    let attach = ev
+        .find("if event_name == crate::session_lane::ATTACH_EVENT {")
+        .expect("an attach over polling");
+    let arm = &ev[attach..];
+    for end in [
+        "polling_attach_end(&answer_lane_event(",
+        "AttachEnd::Dropped(\"polling-unauthenticated\")",
+    ] {
+        assert!(arm.contains(end), "the attach's end `{end}`");
+    }
+    let line = arm
+        .find("attach_line(&end, seat.as_deref(), sid, elapsed)")
+        .expect("the attach's line");
+    let written = arm.find("write_line(level, &line);").expect("written");
+    let left = arm.find("return;").expect("the arm ends");
+    assert!(line < written && written < left, "the line, then the exit");
     let post = body(&worker, "pub async fn handle_polling_post(", "\n}\n");
     for reason in ["kv-binding", "session-closed", "undecoded.polling-batch"] {
         assert!(

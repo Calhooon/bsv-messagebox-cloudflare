@@ -403,6 +403,30 @@ mod attach_path_witness {
         );
     }
 
+    /// The attach takes a hub's `ok` where it carries the generation of the
+    /// record it rests on; without it the refusal is an unknown session's.
+    #[test]
+    fn an_attach_rests_on_a_lane_record_of_this_form_alone() {
+        use crate::session_lane::{proven_verdict, LANE_GENERATION};
+        let earlier = ok_verdict(ID).map(proven_verdict);
+        let stub = Stub::new(earlier, 10);
+        let (end, _, _) = drive(&stub, &frame(), 0);
+        assert_eq!(end, AttachEnd::Refused("unknown-session".into()));
+        refused_on_wire(&stub, "unknown-session");
+
+        let mut current = ok_verdict(ID).unwrap();
+        current["generation"] = json!(LANE_GENERATION);
+        let stub = Stub::new(Ok(proven_verdict(current)), 10);
+        let (end, _, _) = drive(&stub, &frame(), 0);
+        assert_eq!(end, AttachEnd::Answered);
+
+        let refused = json!({ "ok": false, "reason": "expired" });
+        assert_eq!(proven_verdict(refused.clone()), refused);
+        assert!(
+            include_str!("session.rs").contains("answer.map(crate::session_lane::proven_verdict)")
+        );
+    }
+
     /// A slow authentication: the hub ask at its bound after a frame that
     /// waited at the relay, so the end lands past the client's 1,500 ms.
     #[test]

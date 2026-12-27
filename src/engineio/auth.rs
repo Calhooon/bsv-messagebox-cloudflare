@@ -36,9 +36,13 @@
 //!         │      server replies authMessage(InitialResponse)
 //!         ▼
 //!         Authenticated { session_nonce, peer_nonce, peer_identity_key }
+//!         │      the round is selected; the session acts, and is served,
+//!         │      as nobody yet (`verified_session` is `None`)
 //!         │
 //!         │  client → server: authMessage(General)   [first post-auth]
-//!         │      server verifies signature
+//!         │      server verifies signature; the round is verified
+//!         │      (`round_verified`), and from here the session acts and
+//!         │      is served as `peer_identity_key`
 //!         │      session.rs sees `AuthOutcome::AuthenticatedGeneral`
 //!         │      and (one-time) emits the Phase B `authenticated`
 //!         │      follow-up General so the client's
@@ -99,8 +103,9 @@ pub enum SessionAuthState {
     /// send events.
     #[default]
     Unauthenticated,
-    /// Mutual handshake completed. `peer_identity_key` is what Phase C
-    /// uses for routing messages.
+    /// A handshake round is selected: its nonces and the identity it names.
+    /// The session acts and is served as `peer_identity_key` once a signed
+    /// message of that key has verified on this round (`verified_session`).
     Authenticated {
         /// Server-side session nonce we created in `process_initial_request`.
         /// Needed for verifying inbound General signatures (key id is
@@ -111,20 +116,24 @@ pub enum SessionAuthState {
         /// every outbound General we sign so the client's `verifyNonce`
         /// step succeeds.
         peer_nonce: String,
-        /// Verified BRC-103 identity key of the peer (compressed hex).
-        /// This is the value Phase C will use as the routing/identity
-        /// key (mirrors `auth_context.identity_key` from BRC-31 HTTP).
+        /// The BRC-103 identity key this round names (compressed hex): the
+        /// key every signed message of the round is verified against, and,
+        /// once one has, the routing/identity key (mirrors
+        /// `auth_context.identity_key` from BRC-31 HTTP).
         peer_identity_key: String,
     },
 }
 
 impl SessionAuthState {
-    /// True once the BRC-103 handshake has completed.
+    /// True once a BRC-103 handshake round is selected. What a session may
+    /// act and be served as is `verified_session`, never this alone.
     pub fn is_authenticated(&self) -> bool {
         matches!(self, SessionAuthState::Authenticated { .. })
     }
 
-    /// Verified peer identity key, or `None` while unauthenticated.
+    /// The selected round's identity key, or `None` while unauthenticated.
+    /// Read it off a `verified_session`, or in the arm of a signed message
+    /// that has just verified.
     pub fn verified_identity_key(&self) -> Option<&str> {
         match self {
             SessionAuthState::Authenticated {
@@ -132,6 +141,51 @@ impl SessionAuthState {
             } => Some(peer_identity_key),
             _ => None,
         }
+    }
+
+    /// The selected round's own name: the server nonce minted for it.
+    pub fn round(&self) -> Option<&str> {
+        match self {
+            SessionAuthState::Authenticated {
+                server_session_nonce,
+                ..
+            } => Some(server_session_nonce),
+            SessionAuthState::Unauthenticated => None,
+        }
+    }
+}
+
+/// THE RULE (0.8.14): a session acts as an identity, and is served as one,
+/// only once a signed message of that identity's key has verified on it.
+/// `auth` is the selected round and `verified_round` names the round a signed
+/// message (or the attach's keyed proof) has verified on; the session is
+/// `auth` when they are the same round, and nobody otherwise.
+pub fn verified_session<'a>(
+    auth: &'a SessionAuthState,
+    verified_round: Option<&str>,
+) -> Option<&'a SessionAuthState> {
+    match auth.round() {
+        Some(round) if Some(round) == verified_round => Some(auth),
+        _ => None,
+    }
+}
+
+/// THE IDENTITY a session has verified, or `None`. Everything a session does,
+/// and everything it is served, is as this identity: a lane, a room, a push
+/// and a registration are compared with it, by value, where they are used.
+pub fn verified_identity<'a>(
+    auth: &'a SessionAuthState,
+    verified_round: Option<&str>,
+) -> Option<&'a str> {
+    verified_session(auth, verified_round)?.verified_identity_key()
+}
+
+/// The round one auth message verified on: the selected one when the message
+/// was a signed General that verified, none for any other outcome.
+pub fn round_verified(outcome: &AuthOutcome, current: &SessionAuthState) -> Option<String> {
+    match outcome {
+        AuthOutcome::AuthenticatedGeneral { .. } => current.round().map(String::from),
+        _ => None,
     }
 }
 
@@ -236,12 +290,22 @@ pub async fn handle_auth_message(
     }
 }
 
+/// No session verifies as the relay's own identity: a handshake that names it
+/// is refused, and so is a signed message under it on any round.
+fn not_the_relay(named: &PublicKey, relay: &PublicKey) -> Result<(), String> {
+    if named.to_hex() == relay.to_hex() {
+        return Err("the relay's own identity is no session's".into());
+    }
+    Ok(())
+}
+
 /// Server-side `process_initial_request`. Mirrors
 /// `bsv_rs::auth::Peer::process_initial_request` and the middleware's
 /// `handle_initial_request` byte-for-byte so the InitialResponse we
 /// emit on the wire is indistinguishable from what `Peer` would send.
 async fn process_initial_request(msg: &AuthMessage, wallet: &ProtoWallet) -> Result<Value, String> {
     let my_identity = wallet_identity_key(wallet)?;
+    not_the_relay(&msg.identity_key, &my_identity)?;
 
     // Server session nonce (counterparty=Self, matching middleware).
     let session_nonce = create_nonce(wallet, None, ORIGINATOR)
@@ -381,6 +445,8 @@ fn process_general(
             "identity key mismatch: session={peer_identity_key}, msg={sender_hex}"
         ));
     }
+
+    not_the_relay(&msg.identity_key, &wallet_identity_key(wallet)?)?;
 
     let signature = msg
         .signature

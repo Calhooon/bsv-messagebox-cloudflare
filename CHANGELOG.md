@@ -6,6 +6,16 @@ tag publishes the release. Before 0.5.5 releases were cut from a private canonic
 repository with a release script that scrubbed every Cloudflare resource identifier;
 the `scrub` check (`tools/scrub.sh`) now holds that rule on every pull request.
 
+## [0.8.14] - 2026-12-27
+
+A session acts and is served as an identity once a signed message of that identity's key has verified on it, on both transports. No requirement moves: the lock moves this crate's own line alone. No migration.
+
+- **One rule for a session.** On polling and on the WebSocket, a session acts as an identity, and is served as one, once a signed message of that identity's key (or a session attach the identity's hub has verified) has verified on it. Until then nothing is forwarded to a hub, joined, stored or charged for it, no presence is told, and no live message is sent to it.
+- **By value, where it is used:** a live message, a broadcast and a session lane reach a session as the identity it verified; no session verifies as the relay's own identity.
+- **A stored session record:** a hub trusts a stored session record its own verified path wrote; a record of an earlier form is refused as an unknown session, and a client attaches again.
+- **A plain event acts for no identity, on polling as on the WebSocket:** an event not carried in a signed `authMessage` is acted on for no identity; a session attach and a session message over polling are answered as before.
+- **A client that signs its events** meets what it met before, on either transport: the same handshake, events, acknowledgments and order.
+
 ## [0.8.13] - 2026-12-25
 
 A bundle's verdict is one whole read's; a reading that stops short starts again from the bundle's first byte. No requirement moves: the lock moves this crate's own line alone. No migration.
