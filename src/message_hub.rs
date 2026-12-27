@@ -971,6 +971,64 @@ async fn fan_out_socketio<L: SocketIoLeg>(
     ok
 }
 
+/// The hub's stored lane records (`session:<id>`) behind a seam: the real one
+/// is `WorkerLaneRecords`; the tests drive a stub.
+pub(crate) trait LaneRecords {
+    fn get(&self, id: &str) -> impl std::future::Future<Output = Option<HubMirror>>;
+    fn put(
+        &self,
+        record: &HubMirror,
+    ) -> impl std::future::Future<Output = std::result::Result<(), String>>;
+    fn delete(&self, id: &str) -> impl std::future::Future<Output = ()>;
+    fn log(&self, line: String);
+}
+
+struct WorkerLaneRecords(worker::Storage);
+
+impl LaneRecords for WorkerLaneRecords {
+    async fn get(&self, id: &str) -> Option<HubMirror> {
+        let key = MessageHub::session_mirror_key(id);
+        self.0.get(&key).await.ok().flatten()
+    }
+
+    async fn put(&self, record: &HubMirror) -> std::result::Result<(), String> {
+        let key = MessageHub::session_mirror_key(&record.id);
+        self.0.put(&key, record).await.map_err(|e| e.to_string())
+    }
+
+    async fn delete(&self, id: &str) {
+        let _ = self.0.delete(&MessageHub::session_mirror_key(id)).await;
+    }
+
+    fn log(&self, line: String) {
+        console_log!("{}", line);
+    }
+}
+
+/// The one read of a stored lane record: the hub trusts a record its own
+/// verified path wrote (`session_lane::LANE_GENERATION`). Any other is dropped
+/// here and answered as a lane the hub does not hold.
+async fn stored_lane<S: LaneRecords>(store: &S, id: &str) -> Option<HubMirror> {
+    if id.is_empty() {
+        return None;
+    }
+    let record = store.get(id).await?;
+    if record.is_proven() {
+        return Some(record);
+    }
+    store.delete(id).await;
+    store.log(format!(
+        "TRACE_SESSION mirror of an earlier form dropped id={}…",
+        &id[..12.min(id.len())]
+    ));
+    None
+}
+
+/// Keep a record another hub handed over: one of this form alone.
+async fn keep_lane<S: LaneRecords>(store: &S, record: &HubMirror) -> bool {
+    record.is_proven() && store.put(record).await.is_ok()
+}
+
 #[durable_object]
 pub struct MessageHub {
     state: State,
@@ -1927,29 +1985,36 @@ impl MessageHub {
     /// in the update); an existing mirror of another identity is left alone
     /// and logged (a session id is 32 random bytes: this is a bug, not a
     /// collision). A refresh writes only when the window moved past the
-    /// slack; the HTTP counter is never reset by a refresh.
+    /// slack; the HTTP counter is never reset by a refresh. An update of a
+    /// lane of an earlier form writes nothing.
     async fn upsert_session_mirror(&self, identity_key: &str, update: MirrorUpdate) {
+        Self::upsert_lane(&self.lane_records(), identity_key, update).await;
+    }
+
+    async fn upsert_lane<S: LaneRecords>(store: &S, identity_key: &str, update: MirrorUpdate) {
         if update.id.is_empty() || update.key.is_empty() || identity_key.is_empty() {
             return;
         }
         // The mirror stores the identity lower-cased (L6); compare like for like.
         let identity_key = identity_key.to_ascii_lowercase();
         let identity_key = identity_key.as_str();
-        let key = Self::session_mirror_key(&update.id);
-        let existing: Option<HubMirror> = self.state.storage().get(&key).await.ok().flatten();
+        let existing = stored_lane(store, &update.id).await;
+        if !update.is_proven() {
+            return;
+        }
         let next = match existing {
             None => HubMirror::new(identity_key, update),
             Some(m) if m.identity != identity_key => {
-                console_log!(
+                store.log(format!(
                     "MessageHub: session mirror {}… belongs to another identity; ignored",
                     &update.id[..12.min(update.id.len())]
-                );
+                ));
                 return;
             }
             Some(m) if m.key != update.key => {
                 // The same id with a different K cannot happen (the id and K
                 // are minted together); refuse to move the key.
-                console_log!("MessageHub: session mirror key mismatch; ignored");
+                store.log("MessageHub: session mirror key mismatch; ignored".to_string());
                 return;
             }
             Some(mut m) => {
@@ -1961,17 +2026,17 @@ impl MessageHub {
             }
         };
         let fresh = next.last_h == 0;
-        if let Err(e) = self.state.storage().put(&key, &next).await {
-            console_log!("MessageHub: session mirror put failed: {e}");
+        if let Err(e) = store.put(&next).await {
+            store.log(format!("MessageHub: session mirror put failed: {e}"));
             return;
         }
-        console_log!(
+        store.log(format!(
             "TRACE_SESSION mirror {} identity={} id={}… expires_at={}",
             if fresh { "registered" } else { "refreshed" },
             identity_key,
             &next.id[..12.min(next.id.len())],
             next.expires_at_ms
-        );
+        ));
     }
 
     async fn revoke_session_mirror(&self, id: &str) {
@@ -1989,8 +2054,9 @@ impl MessageHub {
         );
     }
 
-    /// Drop every expired mirror (a lost teardown leaves one behind). Runs on
-    /// each socket registration: one list per connect, never per frame.
+    /// Drop every expired mirror (a lost teardown leaves one behind), and
+    /// every one of an earlier form. Runs on each socket registration: one
+    /// list per connect, never per frame.
     async fn sweep_expired_session_mirrors(&self, now_ms: u64) {
         let opts = ListOptions::new().prefix(SESSION_MIRROR_PREFIX);
         let map = match self.state.storage().list_with_options(opts).await {
@@ -2007,7 +2073,8 @@ impl MessageHub {
                 let arr: js_sys::Array = e.into();
                 let k = arr.get(0).as_string().unwrap_or_default();
                 if let Ok(m) = serde_wasm_bindgen::from_value::<HubMirror>(arr.get(1)) {
-                    if !m.is_live(now_ms) && !k.is_empty() {
+                    let kept = m.is_live(now_ms) && m.is_proven();
+                    if !kept && !k.is_empty() {
                         expired.push(k);
                     }
                 }
@@ -2039,28 +2106,20 @@ impl MessageHub {
         &self.state
     }
 
+    fn lane_records(&self) -> WorkerLaneRecords {
+        WorkerLaneRecords(self.state.storage())
+    }
+
     /// Whether this hub holds the mirror of the lane `id`.
     pub(crate) async fn has_session_mirror(&self, id: &str) -> bool {
-        if id.is_empty() {
-            return false;
-        }
-        matches!(
-            self.state
-                .storage()
-                .get::<HubMirror>(&Self::session_mirror_key(id))
-                .await,
-            Ok(Some(_))
-        )
+        stored_lane(&self.lane_records(), id).await.is_some()
     }
 
     /// Keep a mirror another hub handed over (`MessageHubSql`'s forwarded
-    /// session read). `false` when the storage refused it.
+    /// session read). `false` when it is of an earlier form or the storage
+    /// refused it.
     pub(crate) async fn keep_session_mirror(&self, mirror: &HubMirror) -> bool {
-        self.state
-            .storage()
-            .put(&Self::session_mirror_key(&mirror.id), mirror)
-            .await
-            .is_ok()
+        keep_lane(&self.lane_records(), mirror).await
     }
 
     /// `/internal/session-take` (0.8.1): hand the mirror of one lane to the
@@ -2078,12 +2137,7 @@ impl MessageHub {
             Err(e) => return Response::error(format!("invalid session-take body: {e}"), 400),
         };
         let key = Self::session_mirror_key(&take.id);
-        let mirror: Option<HubMirror> = if take.id.is_empty() {
-            None
-        } else {
-            self.state.storage().get(&key).await.ok().flatten()
-        };
-        match mirror {
+        match stored_lane(&self.lane_records(), &take.id).await {
             Some(m) if m.identity == take.identity.to_ascii_lowercase() => {
                 let _ = self.state.storage().delete(&key).await;
                 console_log!(
@@ -2104,12 +2158,7 @@ impl MessageHub {
             ..body
         };
         let key = Self::session_mirror_key(&body.id);
-        let mirror: Option<HubMirror> = if body.id.is_empty() {
-            None
-        } else {
-            self.state.storage().get(&key).await.ok().flatten()
-        };
-        let Some(mut mirror) = mirror else {
+        let Some(mut mirror) = stored_lane(&self.lane_records(), &body.id).await else {
             return Response::from_json(
                 &json!({ "ok": false, "reason": LaneRefusal::UnknownSession.as_str() }),
             );
@@ -2139,9 +2188,12 @@ impl MessageHub {
                     console_log!("MessageHub: session mirror put (verify) failed: {e}");
                     return Response::from_json(&json!({ "ok": false, "reason": "storage" }));
                 }
-                Response::from_json(
-                    &json!({ "ok": true, "identity": mirror.identity, "key": mirror.key }),
-                )
+                Response::from_json(&json!({
+                    "ok": true,
+                    "identity": mirror.identity,
+                    "key": mirror.key,
+                    "generation": mirror.generation,
+                }))
             }
             Err(LaneRefusal::Expired) => {
                 let _ = self.state.storage().delete(&key).await;
@@ -6868,5 +6920,213 @@ mod peer_left_every_room_tests {
             serde_json::from_str(r#"{"identity_key":"k","connected_at_ms":1,"joined_rooms":[]}"#)
                 .unwrap();
         assert!(a.left_rooms.is_empty());
+    }
+}
+
+/// The hub trusts a stored lane record its own verified path wrote
+/// (`session_lane::LANE_GENERATION`). The stub keeps each record as the JSON
+/// it was stored as, so a record without the field is read as stored bytes.
+#[cfg(test)]
+mod lane_record_tests {
+    use super::*;
+    use crate::routes::send_message::test_hub::block_on;
+    use crate::session_lane::{
+        frame_mac, http_event, SessionLane, ATTACH_METHOD, ATTACH_PATH, LANE_GENERATION,
+        MIRROR_REFRESH_SLACK_MS,
+    };
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    const NOW: u64 = 1_757_000_000_000;
+    const IDENTITY: &str = "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    /// The three calls that rest on a record: two HTTP lane calls, and the
+    /// verify a session attach asks for.
+    const CALLS: [(&str, &str); 3] = [
+        ("POST", "/listMessages"),
+        ("POST", "/acknowledgeMessage"),
+        (ATTACH_METHOD, ATTACH_PATH),
+    ];
+
+    #[derive(Default)]
+    struct Records(RefCell<BTreeMap<String, Value>>);
+
+    impl LaneRecords for Records {
+        async fn get(&self, id: &str) -> Option<HubMirror> {
+            let stored = self.0.borrow().get(id).cloned()?;
+            Some(serde_json::from_value(stored).expect("a stored record reads"))
+        }
+        async fn put(&self, record: &HubMirror) -> std::result::Result<(), String> {
+            let stored = serde_json::to_value(record).unwrap();
+            self.0.borrow_mut().insert(record.id.clone(), stored);
+            Ok(())
+        }
+        async fn delete(&self, id: &str) {
+            self.0.borrow_mut().remove(id);
+        }
+        fn log(&self, _line: String) {}
+    }
+
+    impl Records {
+        fn has(&self, lane: &SessionLane) -> bool {
+            self.0.borrow().contains_key(&lane.id)
+        }
+        fn upsert(&self, update: MirrorUpdate) {
+            block_on(MessageHub::upsert_lane(self, IDENTITY, update));
+        }
+        /// The record of `lane` as an earlier form stored it.
+        fn store_earlier(&self, lane: &SessionLane) {
+            let record = HubMirror::new(IDENTITY, MirrorUpdate::from(lane));
+            self.0
+                .borrow_mut()
+                .insert(lane.id.clone(), without_generation(&record));
+        }
+        /// One call under the lane, read and judged as `verify_session` does:
+        /// no record is an unknown session, and an accepted counter is stored.
+        fn call(
+            &self,
+            lane: &SessionLane,
+            h: u64,
+            (method, path): (&str, &str),
+        ) -> std::result::Result<(), LaneRefusal> {
+            let Some(mut record) = block_on(stored_lane(self, &lane.id)) else {
+                return Err(LaneRefusal::UnknownSession);
+            };
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&hex::decode(&lane.key).unwrap());
+            let mac = hex::encode(frame_mac(&key, h, &http_event(method, path), "{}"));
+            let digest = bsv_rs::primitives::sha256(b"{}");
+            record.verify_http(h, method, path, &digest, &mac, NOW)?;
+            block_on(self.put(&record)).unwrap();
+            Ok(())
+        }
+    }
+
+    fn without_generation<T: Serialize>(stored: &T) -> Value {
+        let mut v = serde_json::to_value(stored).unwrap();
+        v.as_object_mut()
+            .unwrap()
+            .remove("generation")
+            .expect("the field is stored");
+        v
+    }
+
+    fn lane(seed: u8) -> SessionLane {
+        SessionLane::mint(IDENTITY, "c", "s", &[seed; 64], NOW, "ask").0
+    }
+
+    #[test]
+    fn a_hub_trusts_a_lane_record_its_own_verified_path_wrote() {
+        let store = Records::default();
+        let mut lane = lane(1);
+        store.upsert(MirrorUpdate::from(&lane));
+        for (i, call) in CALLS.into_iter().enumerate() {
+            let h = i as u64 + 1;
+            assert_eq!(store.call(&lane, h, call), Ok(()));
+            assert_eq!(store.call(&lane, h, call), Err(LaneRefusal::Replay));
+        }
+        // A renewal moves the window; the counter and the form stay.
+        lane.expires_at_ms += 2 * MIRROR_REFRESH_SLACK_MS;
+        store.upsert(MirrorUpdate::from(&lane));
+        let record = block_on(stored_lane(&store, &lane.id)).unwrap();
+        assert_eq!(record.expires_at_ms, lane.expires_at_ms);
+        assert_eq!((record.last_h, record.generation), (3, LANE_GENERATION));
+        assert_eq!(store.call(&lane, 3, CALLS[0]), Err(LaneRefusal::Replay));
+        assert_eq!(store.call(&lane, 4, CALLS[0]), Ok(()));
+    }
+
+    #[test]
+    fn a_lane_record_of_an_earlier_form_is_refused_and_dropped() {
+        for call in CALLS {
+            let store = Records::default();
+            let earlier = lane(1);
+            store.store_earlier(&earlier);
+            assert!(store.has(&earlier));
+            assert_eq!(
+                store.call(&earlier, 1, call),
+                Err(LaneRefusal::UnknownSession),
+                "{call:?}"
+            );
+            assert!(!store.has(&earlier), "{call:?}: the record is gone");
+            // The client attaches again: its next lane is served.
+            let next = lane(2);
+            store.upsert(MirrorUpdate::from(&next));
+            assert_eq!(store.call(&next, 1, call), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_renewal_of_a_lane_of_an_earlier_form_is_refused_and_its_record_dropped() {
+        let store = Records::default();
+        let mut earlier = lane(1);
+        store.store_earlier(&earlier);
+        earlier.expires_at_ms += 2 * MIRROR_REFRESH_SLACK_MS;
+        let update = without_generation(&MirrorUpdate::from(&earlier));
+        let update: MirrorUpdate = serde_json::from_value(update).unwrap();
+        store.upsert(update.clone());
+        assert!(!store.has(&earlier), "the record is gone");
+        store.upsert(update.clone());
+        assert!(!store.has(&earlier), "and none is written in its place");
+        assert_eq!(
+            store.call(&earlier, 1, CALLS[0]),
+            Err(LaneRefusal::UnknownSession)
+        );
+
+        // Nor does it renew a record of this form.
+        let mut current = lane(1);
+        store.upsert(MirrorUpdate::from(&current));
+        store.upsert(update);
+        let record = block_on(stored_lane(&store, &current.id)).unwrap();
+        assert_eq!(record.expires_at_ms, current.expires_at_ms);
+
+        // A renewal by a lane of this form does not lift an earlier record to
+        // it: the record is written anew from the lane.
+        let store = Records::default();
+        let mut foreign = lane(1);
+        foreign.key = "ff".repeat(32);
+        store.store_earlier(&foreign);
+        current.expires_at_ms += 2 * MIRROR_REFRESH_SLACK_MS;
+        store.upsert(MirrorUpdate::from(&current));
+        assert_eq!(
+            store.call(&foreign, 1, CALLS[0]),
+            Err(LaneRefusal::BadMac),
+            "the earlier record's key is not kept"
+        );
+        assert_eq!(store.call(&current, 1, CALLS[0]), Ok(()));
+    }
+
+    #[test]
+    fn a_record_handed_over_by_another_hub_is_kept_in_this_form_alone() {
+        let store = Records::default();
+        let lane = lane(1);
+        let record = HubMirror::new(IDENTITY, MirrorUpdate::from(&lane));
+        let earlier: HubMirror = serde_json::from_value(without_generation(&record)).unwrap();
+        assert!(!block_on(keep_lane(&store, &earlier)));
+        assert!(!store.has(&lane));
+        assert!(block_on(keep_lane(&store, &record)));
+        assert_eq!(store.call(&lane, 1, CALLS[0]), Ok(()));
+    }
+
+    /// The hub's handlers, which no host test can mount, read a record through
+    /// `stored_lane` alone; the sweep, which lists them, drops by the same rule.
+    #[test]
+    fn every_read_of_a_lane_record_asks_its_form() {
+        let src = include_str!("message_hub.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod ").unwrap()];
+        let of = |head: &str| {
+            let body = &code[code.find(head).unwrap_or_else(|| panic!("{head}"))..];
+            &body[..body.find("\n    }\n").unwrap()]
+        };
+        for head in [
+            "async fn upsert_lane<",
+            "async fn has_session_mirror(",
+            "async fn handle_session_take(",
+            "async fn verify_session(",
+        ] {
+            assert!(of(head).contains("stored_lane("), "{head}");
+            assert!(!of(head).contains(".get("), "{head}");
+        }
+        assert!(of("async fn keep_session_mirror(").contains("keep_lane("));
+        assert!(of("async fn sweep_expired_session_mirrors(").contains("m.is_proven()"));
+        assert!(of("async fn verify_session(").contains("\"generation\": mirror.generation"));
     }
 }
