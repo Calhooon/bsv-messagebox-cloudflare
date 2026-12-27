@@ -266,9 +266,41 @@ impl SessionState {
         auth::verified_session(&self.auth, self.verified_round.as_deref())
     }
 
+    /// The identity this session has verified (`auth::verified_identity`).
+    fn verified_identity(&self) -> Option<&str> {
+        auth::verified_identity(&self.auth, self.verified_round.as_deref())
+    }
+
+    /// Whether a push into `room_id` is this session's: the room's owner is
+    /// the identity the hub pushes for, and the session is served it only as
+    /// the identity it verified.
+    fn serves_room(&self, room_id: &str) -> bool {
+        crate::message_hub::room_identity(room_id)
+            .is_some_and(|owner| self.verified_identity() == Some(owner))
+    }
+
+    /// The session's lane, where the identity it was minted for is the one
+    /// the session verified; no lane otherwise.
+    fn lane_in_use(&mut self) -> Option<&mut SessionLane> {
+        let verified = auth::verified_identity(&self.auth, self.verified_round.as_deref())?;
+        self.lane.as_mut().filter(|lane| lane.identity == verified)
+    }
+
+    /// Whether the lane is `identity`'s, on a session that verified it.
+    fn lane_is_of(&self, identity: &str) -> bool {
+        self.verified_identity() == Some(identity)
+            && self.lane.as_ref().is_some_and(|l| l.identity == identity)
+    }
+
     /// Take the selected round, and the round a signed message verified on
-    /// where there is one.
-    fn take_round(&mut self, current: SessionAuthState, verified_round: Option<String>) {
+    /// where there is one. The identity then verified keeps its own lane and
+    /// rooms; what is held for any other is cleared, and a cleared lane is
+    /// returned.
+    fn take_round(
+        &mut self,
+        current: SessionAuthState,
+        verified_round: Option<String>,
+    ) -> Option<SessionLane> {
         self.auth = current;
         if verified_round.is_some() {
             self.verified_round = verified_round;
@@ -276,20 +308,27 @@ impl SessionState {
         if self.auth.is_authenticated() {
             self.connected = true;
         }
+        let verified = self.verified_identity()?.to_string();
+        let held = self.joined_rooms.len();
+        self.joined_rooms
+            .retain(|r| crate::message_hub::room_identity(r) == Some(verified.as_str()));
+        if self.joined_rooms.len() != held {
+            self.registry_refreshed_at_ms = None;
+        }
+        self.lane.take_if(|lane| lane.identity != verified)
     }
 
-    /// The lane's verdict on one inbound frame. A lane serves a verified
-    /// session: on any other the frame names no session.
+    /// The lane's verdict on one inbound frame. A lane serves the session that
+    /// verified its identity: on any other the frame names no session.
     fn lane_verdict(
         &mut self,
         frame: Option<&LaneFrame>,
         now_ms: u64,
     ) -> std::result::Result<(String, String), LaneRefusal> {
-        let verified = self.verified_session().is_some();
-        match (frame, self.lane.as_mut()) {
+        match (frame, self.lane_in_use()) {
             (None, _) => Err(LaneRefusal::Malformed),
-            (Some(f), Some(lane)) if verified => lane.verify_inbound(f, now_ms),
-            (Some(_), _) => Err(LaneRefusal::UnknownSession),
+            (Some(f), Some(lane)) => lane.verify_inbound(f, now_ms),
+            (Some(_), None) => Err(LaneRefusal::UnknownSession),
         }
     }
 
@@ -391,6 +430,13 @@ impl WsAttachment {
     fn verified_session(&self) -> Option<&SessionAuthState> {
         auth::verified_session(&self.auth, self.verified_round.as_deref())
     }
+}
+
+/// An identity a session has moved on from: its hub is told as at a close, the
+/// lane it held revoked with it.
+struct LeftIdentity {
+    identity: String,
+    lane_id: Option<String>,
 }
 
 /// Record a `joinRoom` / `leaveRoom` in the SESSION's own room list — the list
@@ -790,7 +836,8 @@ impl DurableObject for EngineIoSession {
         self.ensure_inner(&qp);
         if req.method() == Method::Post && path == "/internal/auth-round" {
             let input: auth::PollingAuthInput = req.json().await?;
-            let (outcome, state) = self.auth_round(&input.message, input.completed).await?;
+            let (outcome, state, left) = self.auth_round(&input.message, input.completed).await?;
+            self.leave_identity(left).await;
             return Response::from_json(&(outcome, state));
         }
 
@@ -1263,7 +1310,7 @@ impl EngineIoSession {
         &self,
         arg: &Value,
         completed: Option<SessionAuthState>,
-    ) -> Result<(AuthOutcome, SessionAuthState)> {
+    ) -> Result<(AuthOutcome, SessionAuthState, Option<LeftIdentity>)> {
         let key = self.env.secret("SERVER_PRIVATE_KEY")?.to_string();
         let wallet = make_wallet(&key).map_err(Error::RustError)?;
         let mut rounds = self
@@ -1280,6 +1327,7 @@ impl EngineIoSession {
                     .unwrap_or_default(),
                 rounds: Vec::new(),
             });
+        let before = rounds.current.clone();
         let outcome = if let Some(state) = completed {
             // The protected DO endpoint receives only this Worker's own
             // InitialResponse state, before it enqueues that response.
@@ -1295,11 +1343,24 @@ impl EngineIoSession {
         // The round this message verified on (a signed General alone), kept
         // for the upgrade; one write per round.
         let verified_round = auth::round_verified(&outcome, &rounds.current);
-        let held = self
+        let mut held = self
             .inner
             .borrow()
             .as_ref()
             .and_then(|s| s.verified_round.clone());
+        // A signed message of another identity: the one verified until now
+        // leaves this session, and its hub is told (`leave_identity`).
+        let moved = verified_round.is_some()
+            && before.verified_identity_key() != rounds.current.verified_identity_key();
+        if moved && held.is_none() {
+            held = self.state.storage().get(VERIFIED_ROUND_KEY).await?;
+        }
+        let mut left = auth::verified_identity(&before, held.as_deref())
+            .filter(|_| moved)
+            .map(|identity| LeftIdentity {
+                identity: identity.to_string(),
+                lane_id: None,
+            });
         if verified_round.is_some() && verified_round != held {
             self.state
                 .storage()
@@ -1307,10 +1368,32 @@ impl EngineIoSession {
                 .await?;
         }
         if let Some(state) = self.inner.borrow_mut().as_mut() {
-            state.take_round(rounds.current.clone(), verified_round);
+            if let Some(lane) = state.take_round(rounds.current.clone(), verified_round) {
+                left = Some(LeftIdentity {
+                    identity: lane.identity,
+                    lane_id: Some(lane.id),
+                });
+            }
         }
         self.persist_to_ws_attachment();
-        Ok((outcome, rounds.current))
+        Ok((outcome, rounds.current, left))
+    }
+
+    /// Drop this session's registration at the hub of an identity it no longer
+    /// acts as, and that identity's lane with it, as a close does.
+    async fn leave_identity(&self, left: Option<LeftIdentity>) {
+        let Some(left) = left else { return };
+        let sid = self
+            .inner
+            .borrow()
+            .as_ref()
+            .map(|s| s.sid.clone())
+            .unwrap_or_default();
+        if sid.is_empty() {
+            return;
+        }
+        self.post_registration(&left.identity, &sid, false, left.lane_id.as_deref())
+            .await;
     }
 
     /// WebSocket upgrade. After the handshake we mark the transport as
@@ -1642,9 +1725,12 @@ impl EngineIoSession {
             }
         };
 
-        let outcome = match self.auth_round(arg, None).await {
-            Ok((outcome, _)) => outcome,
-            Err(e) => AuthOutcome::Error(format!("auth authority unavailable: {e}")),
+        let (outcome, left) = match self.auth_round(arg, None).await {
+            Ok((outcome, _, left)) => (outcome, left),
+            Err(e) => (
+                AuthOutcome::Error(format!("auth authority unavailable: {e}")),
+                None,
+            ),
         };
         match outcome {
             AuthOutcome::Outbound(msgs) => {
@@ -1741,6 +1827,7 @@ impl EngineIoSession {
                     .verified_identity_key()
                     .map(String::from)
                     .unwrap_or_default();
+                self.leave_identity(left).await;
 
                 // M10 #61 Phase D follow-up — short-circuit the
                 // auth-handshake event off the MessageHub critical path.
@@ -1873,6 +1960,8 @@ impl EngineIoSession {
                 // `record_room_membership`.
                 let hub_confirmed_join = outbound.iter().any(|ev| ev.event_name == "joinedRoom");
                 let rooms_changed = match self.inner.borrow_mut().as_mut() {
+                    // The answer is for the identity that asked.
+                    Some(s) if s.verified_identity() != Some(identity_key.as_str()) => return,
                     Some(s) => {
                         let changed = record_room_membership(
                             &mut s.joined_rooms,
@@ -2111,6 +2200,8 @@ impl EngineIoSession {
                 // 11): the heartbeat's registry-refresh gate reads it.
                 let hub_confirmed_join = outbound.iter().any(|ev| ev.event_name == "joinedRoom");
                 let rooms_changed = match self.inner.borrow_mut().as_mut() {
+                    // The answer is for the identity that asked.
+                    Some(s) if s.verified_identity() != Some(identity_key.as_str()) => return,
                     Some(s) => {
                         let changed = record_room_membership(
                             &mut s.joined_rooms,
@@ -2137,6 +2228,13 @@ impl EngineIoSession {
                 }
             }
         }
+    }
+
+    /// The relay's own identity key, or `None` without its secret.
+    fn relay_identity(&self) -> Option<String> {
+        let key = self.env.secret("SERVER_PRIVATE_KEY").ok()?.to_string();
+        let wallet = make_wallet(&key).ok()?;
+        Some(auth::wallet_identity_key(&wallet).ok()?.to_hex())
     }
 
     /// The reference lane from a path that holds no wallet yet: build it
@@ -2182,7 +2280,7 @@ impl EngineIoSession {
             let Some(s) = guard.as_mut() else {
                 return false;
             };
-            let Some(lane) = s.lane.as_mut() else {
+            let Some(lane) = s.lane_in_use() else {
                 return false;
             };
             if !lane.active || !lane.is_live(now) {
@@ -2288,11 +2386,13 @@ impl EngineIoSession {
         // bsv-low W-B (D10): once the client has spoken on the session lane,
         // every forward carries the lane's mirror (id, K, the window) so the
         // identity's hub can verify the HTTP lane: no extra await, the hub
-        // writes it only when the window moved past the slack.
+        // writes it only when the window moved past the slack. The lane is
+        // the forwarded identity's own, or none rides.
         let session: Option<MirrorUpdate> = self
             .inner
             .borrow()
             .as_ref()
+            .filter(|s| s.lane_is_of(identity_key))
             .and_then(|s| s.lane.as_ref())
             .filter(|lane| lane.active)
             .map(MirrorUpdate::from);
@@ -2544,9 +2644,11 @@ impl EngineIoSession {
 
     /// `/internal/socketio-broadcast` — receive a broadcast push from
     /// the per-identity MessageHub and emit it to this session as a
-    /// signed `sendMessage` General. The session must be a verified one
-    /// (`SessionState::verified_session`); if not, drop the broadcast and
-    /// return 200 so the hub doesn't keep retrying.
+    /// signed `sendMessage` General. The session must have verified the
+    /// identity the push is for, the room's owner (`SessionState::serves_room`);
+    /// if not, drop the broadcast and return 200 so the hub doesn't keep
+    /// retrying. The answer to a push for another identity than the one the
+    /// session verified is `PUSH_ANOTHER_IDENTITY`: the hub drops the entry.
     async fn handle_socketio_broadcast(&self, req: &mut Request) -> Result<Response> {
         let t_in = Date::now().as_millis();
         let body: BroadcastBody = match req.json().await {
@@ -2622,7 +2724,7 @@ impl EngineIoSession {
         // Snapshot auth state for signing. We never hold the borrow
         // across the wallet construction below (which is sync, but the
         // discipline matches the rest of this file).
-        let snap_state = {
+        let (snap_state, serves) = {
             let guard = self.inner.borrow();
             let s = match guard.as_ref() {
                 Some(s) => s,
@@ -2630,11 +2732,16 @@ impl EngineIoSession {
                     return Response::from_json(&json!({ "delivered": 0, "reason": "no session" }));
                 }
             };
-            s.verified_session().cloned()
+            (s.verified_session().cloned(), s.serves_room(&body.room_id))
         };
         let Some(snap_state) = snap_state else {
             return Response::from_json(&json!({ "delivered": 0, "reason": "unauthenticated" }));
         };
+        if !serves {
+            return Response::from_json(
+                &json!({ "delivered": 0, "reason": crate::message_hub::PUSH_ANOTHER_IDENTITY }),
+            );
+        }
 
         let server_key = match self.env.secret("SERVER_PRIVATE_KEY") {
             Ok(s) => s.to_string(),
@@ -2888,6 +2995,14 @@ impl AttachPort for DoAttachPort<'_> {
         identity: &str,
         verify_body: String,
     ) -> std::result::Result<Value, HubFault> {
+        // No session verifies as the relay's own identity, by an attach either.
+        match self.s.relay_identity() {
+            None => return Err(HubFault::Binding),
+            Some(relay) if relay == identity => {
+                return Ok(json!({ "ok": false, "reason": LaneRefusal::UnknownSession.as_str() }));
+            }
+            Some(_) => {}
+        }
         let ask = async {
             let Ok(namespace) = self.s.env.durable_object("MESSAGE_HUB") else {
                 return Ok(Err(HubFault::Binding));
@@ -4217,5 +4332,156 @@ mod verified_session_tests {
             .expect("the round verified");
         let selected = commit.find("s.auth = state;").expect("the round selected");
         assert!(verified < selected);
+    }
+
+    fn room(identity: &str) -> String {
+        format!("{identity}-inbox")
+    }
+
+    /// `client` verifies on the session: its handshake, then a signed message.
+    async fn verify(
+        s: &mut SessionState,
+        rounds: &mut AuthRoundState,
+        client: &ProtoWallet,
+        nonce: &str,
+        server: &ProtoWallet,
+    ) {
+        take(s, rounds, &initial(client, nonce), server).await;
+        let round = rounds.rounds.last().unwrap().clone();
+        let signed = general(&round, client, server);
+        let outcome = take(s, rounds, &signed, server).await;
+        assert!(matches!(outcome, AuthOutcome::AuthenticatedGeneral { .. }));
+        assert_eq!(served_as(s), Some(identity(client)));
+    }
+
+    #[tokio::test]
+    async fn a_live_message_reaches_a_session_as_the_identity_it_verified() {
+        let (server, a, b) = (wallet("11"), wallet("22"), wallet("33"));
+        let (id_a, id_b) = (identity(&a), identity(&b));
+        let mut s = SessionState::new("sid".into());
+        let mut rounds = AuthRoundState::default();
+        take(&mut s, &mut rounds, &initial(&a, "n1"), &server).await;
+        assert!(!s.serves_room(&room(&id_a)), "nothing has verified");
+
+        verify(&mut s, &mut rounds, &a, "n2", &server).await;
+        assert!(s.serves_room(&room(&id_a)));
+        assert!(!s.serves_room(&room(&id_b)), "another identity's hub");
+        assert!(!s.serves_room("inbox"), "a room that names no identity");
+        let woken = SessionState::from_attachment(&s.to_attachment());
+        assert!(woken.serves_room(&room(&id_a)) && !woken.serves_room(&room(&id_b)));
+
+        let mut other = SessionState::new("sid2".into());
+        let mut rounds = AuthRoundState::default();
+        verify(&mut other, &mut rounds, &b, "n3", &server).await;
+        assert!(other.serves_room(&room(&id_b)));
+
+        // The push reads the answer before anything is sent.
+        let push = body("async fn handle_socketio_broadcast(");
+        let asked = push.find("s.serves_room(&body.room_id)").unwrap();
+        let refused = push.find("PUSH_ANOTHER_IDENTITY }").unwrap();
+        let sent = push.find("self.emit_on_session_lane(").unwrap();
+        assert!(asked < refused && refused < sent);
+    }
+
+    #[tokio::test]
+    async fn no_session_verifies_as_the_relay_s_own_identity() {
+        let (server, client) = (wallet("11"), wallet("22"));
+        let mut s = SessionState::new("sid".into());
+        let mut rounds = AuthRoundState::default();
+        let outcome = take(&mut s, &mut rounds, &initial(&server, "n1"), &server).await;
+        assert!(matches!(outcome, AuthOutcome::Error(_)), "{outcome:?}");
+        assert!(rounds.rounds.is_empty() && !s.auth.is_authenticated());
+
+        // On a round that names the relay, a message the relay signed is no
+        // caller's proof.
+        let named = SessionAuthState::Authenticated {
+            server_session_nonce: "server-nonce".into(),
+            peer_nonce: "peer-nonce".into(),
+            peer_identity_key: identity(&server),
+        };
+        let signed = general(&named, &server, &server);
+        let outcome = take(&mut s, &mut rounds, &signed, &server).await;
+        assert!(matches!(outcome, AuthOutcome::Error(_)), "no such round");
+        rounds.current = named.clone();
+        rounds.rounds.push(named);
+        let outcome = take(&mut s, &mut rounds, &signed, &server).await;
+        assert!(matches!(outcome, AuthOutcome::Error(_)), "{outcome:?}");
+        assert_eq!(served_as(&s), None);
+
+        // Any other key verifies as before.
+        let mut s = SessionState::new("sid".into());
+        let mut rounds = AuthRoundState::default();
+        verify(&mut s, &mut rounds, &client, "n2", &server).await;
+
+        // The attach asks the same before it asks a hub.
+        let ask = body("async fn ask_hub(");
+        let relay = ask.find("Some(relay) if relay == identity").unwrap();
+        assert!(relay < ask.find("namespace.id_from_name(identity)").unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_lane_and_a_room_are_held_by_the_identity_the_session_verified() {
+        let (server, a, b) = (wallet("11"), wallet("22"), wallet("33"));
+        let (id_a, id_b) = (identity(&a), identity(&b));
+        let mut s = SessionState::new("sid".into());
+        let mut rounds = AuthRoundState::default();
+        verify(&mut s, &mut rounds, &a, "n1", &server).await;
+        let (mut lane, _) = SessionLane::mint(&id_a, "c", "s", &[7u8; 64], NOW, "ask");
+        lane.active = true;
+        let mut frame = lane
+            .clone()
+            .seal_outbound("sendMessage", "{}", NOW)
+            .unwrap();
+        frame.s = Some(lane.id.clone());
+        s.lane = Some(lane.clone());
+        s.joined_rooms = vec![room(&id_a)];
+        s.registry_refreshed_at_ms = Some(NOW);
+        assert!(s.lane_is_of(&id_a) && !s.lane_is_of(&id_b));
+
+        // The same identity's next round keeps what is its own.
+        verify(&mut s, &mut rounds, &a, "n2", &server).await;
+        assert_eq!(s.lane, Some(lane.clone()));
+        assert_eq!(s.joined_rooms, vec![room(&id_a)]);
+        assert_eq!(s.registry_refreshed_at_ms, Some(NOW));
+
+        // The session names another identity, which has verified nothing: no
+        // lane is in use and no push is served.
+        let mut named = SessionState::from_attachment(&s.to_attachment());
+        let mut another = AuthRoundState::default();
+        let msg = initial(&b, "n3");
+        advance_auth_rounds(&msg, &mut another.current, &mut another.rounds, &server).await;
+        named.take_round(another.current, None);
+        assert!(named.lane_in_use().is_none() && !named.lane_is_of(&id_a));
+        assert!(!named.serves_room(&room(&id_a)) && !named.serves_room(&room(&id_b)));
+
+        // It verifies: the earlier identity's lane and rooms are cleared.
+        verify(&mut s, &mut rounds, &b, "n4", &server).await;
+        assert_eq!(s.lane, None);
+        assert!(s.joined_rooms.is_empty());
+        assert_eq!(s.registry_refreshed_at_ms, None);
+        assert!(s.serves_room(&room(&id_b)) && !s.serves_room(&room(&id_a)));
+
+        // A lane is used under its own identity alone, wherever it is held.
+        s.lane = Some(lane.clone());
+        assert!(s.lane_in_use().is_none());
+        assert!(!s.lane_is_of(&id_a) && !s.lane_is_of(&id_b));
+        assert_eq!(
+            s.lane_verdict(Some(&frame), NOW),
+            Err(LaneRefusal::UnknownSession)
+        );
+        assert_eq!(s.lane, Some(lane), "the lane has not moved");
+
+        // The first identity verifies again and is served again.
+        verify(&mut s, &mut rounds, &a, "n5", &server).await;
+        assert!(s.serves_room(&room(&id_a)) && !s.serves_room(&room(&id_b)));
+        assert!(s.lane_verdict(Some(&frame), NOW).is_ok());
+
+        assert!(body("fn emit_on_session_lane(").contains("s.lane_in_use()"));
+        assert!(body("async fn forward_event_to_message_hub(")
+            .contains(".filter(|s| s.lane_is_of(identity_key))"));
+        assert_eq!(
+            code().matches("self.leave_identity(left).await;").count(),
+            2
+        );
     }
 }
