@@ -12,6 +12,7 @@ A session acts and is served as an identity once a signed message of that identi
 
 - **One rule for a session.** On polling and on the WebSocket, a session acts as an identity, and is served as one, once a signed message of that identity's key (or a session attach the identity's hub has verified) has verified on it. Until then nothing is forwarded to a hub, joined, stored or charged for it, no presence is told, and no live message is sent to it.
 - **By value, where it is used:** a live message, a broadcast and a session lane reach a session as the identity it verified; no session verifies as the relay's own identity.
+- **A stored session record:** a hub trusts a stored session record its own verified path wrote; a record of an earlier form is refused as an unknown session, and a client attaches again.
 - **A plain event acts for no identity, on polling as on the WebSocket:** an event not carried in a signed `authMessage` is acted on for no identity; a session attach and a session message over polling are answered as before.
 - **A client that signs its events** meets what it met before, on either transport: the same handshake, events, acknowledgments and order.
 

@@ -229,7 +229,8 @@ impl SessionState {
             awaiting_pong_since_ms: att.awaiting_pong_since_ms,
             last_ping_at_ms: att.last_ping_at_ms,
             registry_refreshed_at_ms: att.registry_refreshed_at_ms,
-            lane: att.lane.clone(),
+            // A lane of an earlier form serves nobody (`LANE_GENERATION`).
+            lane: att.lane.clone().filter(SessionLane::is_proven),
             attach_attempted: att.attach_attempted,
         }
     }
@@ -3041,7 +3042,7 @@ impl AttachPort for DoAttachPort<'_> {
         )
         .await
         {
-            Ok(answer) => answer,
+            Ok(answer) => answer.map(crate::session_lane::proven_verdict),
             Err(_) => Err(HubFault::Timeout),
         }
     }
@@ -4486,5 +4487,49 @@ mod verified_session_tests {
             code().matches("self.leave_identity(left).await;").count(),
             2
         );
+    }
+
+    /// A lane stored with the session is used where this code minted it. One
+    /// of an earlier form is not the session's after a wake, whoever verifies;
+    /// the lane minted next serves.
+    #[tokio::test]
+    async fn a_session_s_stored_lane_of_an_earlier_form_is_dropped() {
+        let (server, client) = (wallet("11"), wallet("22"));
+        let id = identity(&client);
+        let mut s = SessionState::new("sid".into());
+        let mut rounds = AuthRoundState::default();
+        verify(&mut s, &mut rounds, &client, "n1", &server).await;
+        let (mut lane, _) = SessionLane::mint(&id, "c", "s", &[7u8; 64], NOW, "ask");
+        lane.active = true;
+        let mut frame = lane
+            .clone()
+            .seal_outbound("sendMessage", "{}", NOW)
+            .unwrap();
+        frame.s = Some(lane.id.clone());
+        s.lane = Some(lane.clone());
+        let stored = serde_json::to_value(s.to_attachment()).unwrap();
+
+        let current: WsAttachment = serde_json::from_value(stored.clone()).unwrap();
+        let mut woken = SessionState::from_attachment(&current);
+        assert!(woken.lane_is_of(&id));
+        assert!(woken.lane_verdict(Some(&frame), NOW).is_ok());
+
+        let mut earlier = stored;
+        earlier["lane"]
+            .as_object_mut()
+            .unwrap()
+            .remove("generation")
+            .expect("the field is stored");
+        let earlier: WsAttachment = serde_json::from_value(earlier).unwrap();
+        let mut woken = SessionState::from_attachment(&earlier);
+        assert_eq!(woken.lane, None);
+        verify(&mut woken, &mut rounds, &client, "n2", &server).await;
+        assert!(!woken.lane_is_of(&id));
+        assert_eq!(
+            woken.lane_verdict(Some(&frame), NOW),
+            Err(LaneRefusal::UnknownSession)
+        );
+        woken.lane = Some(lane);
+        assert!(woken.lane_verdict(Some(&frame), NOW).is_ok());
     }
 }

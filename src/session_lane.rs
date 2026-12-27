@@ -83,6 +83,12 @@ pub const HTTP_REFUSED_CODE: &str = "ERR_SESSION_REFUSED";
 /// instead of one per frame).
 pub const MIRROR_REFRESH_SLACK_MS: u64 = 60 * 1000;
 
+/// The generation of a lane this code mints (`SessionLane::mint`, called only
+/// once the identity has verified). A lane, its mirror update and the hub's
+/// record each carry it, and one without it is refused and dropped wherever it
+/// is read. It names a form, not a secret; it never crosses to the client.
+pub const LANE_GENERATION: u8 = 1;
+
 /// The session record the socket DO persists (in its attachment) and mirrors
 /// into the identity's hub (for the HTTP lane).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +116,9 @@ pub struct SessionLane {
     /// out as `sessionEvent` only from then on (before that the client may
     /// be a reference client that will never read one).
     pub active: bool,
+    /// See `LANE_GENERATION`; absent reads as `0`, which is refused.
+    #[serde(default)]
+    pub generation: u8,
 }
 
 /// What the handshake's last message carries to a session-aware client.
@@ -229,6 +238,16 @@ pub struct MirrorUpdate {
     #[serde(default)]
     // bounded: a millisecond stamp
     pub minted_at_ms: u64,
+    /// The lane's own (`SessionLane::generation`).
+    #[serde(default)]
+    pub generation: u8,
+}
+
+impl MirrorUpdate {
+    /// See `LANE_GENERATION`.
+    pub fn is_proven(&self) -> bool {
+        self.generation == LANE_GENERATION
+    }
 }
 
 impl From<&SessionLane> for MirrorUpdate {
@@ -238,6 +257,7 @@ impl From<&SessionLane> for MirrorUpdate {
             key: lane.key.clone(),
             expires_at_ms: lane.expires_at_ms,
             minted_at_ms: lane.minted_at_ms,
+            generation: lane.generation,
         }
     }
 }
@@ -281,6 +301,10 @@ pub struct HubMirror {
     /// mirror persisted before this reads back from its number.
     #[serde(default, with = "u64_as_string")]
     pub seen_mask: u64,
+    /// The lane's own, from the update that made this record
+    /// (`LANE_GENERATION`); a refresh never writes it.
+    #[serde(default)]
+    pub generation: u8,
 }
 
 /// `u64` ⇄ a decimal string on the wire (see `HubMirror::seen_mask`); a number is still read (the rows persisted
@@ -322,7 +346,13 @@ impl HubMirror {
             minted_at_ms: update.minted_at_ms,
             last_h: 0,
             seen_mask: 0,
+            generation: update.generation,
         }
+    }
+
+    /// See `LANE_GENERATION`.
+    pub fn is_proven(&self) -> bool {
+        self.generation == LANE_GENERATION
     }
 
     /// Whether a socket-lane refresh is worth a storage write: only when the
@@ -407,6 +437,17 @@ impl HubMirror {
     }
 }
 
+/// The hub's verdict as an attach takes it: an `ok` that does not carry the
+/// generation of the record it rests on is an unknown session's.
+pub fn proven_verdict(verdict: serde_json::Value) -> serde_json::Value {
+    let ok = verdict.get("ok").and_then(|v| v.as_bool()) == Some(true);
+    let generation = verdict.get("generation").and_then(|v| v.as_u64());
+    if ok && generation != Some(u64::from(LANE_GENERATION)) {
+        return serde_json::json!({ "ok": false, "reason": Refusal::UnknownSession.as_str() });
+    }
+    verdict
+}
+
 /// Seal an HTTP response under the request's own counter: the client reads
 /// `x-low-session-n` back (the same `h`) and `x-low-session-mac` = this.
 pub fn response_mac(key_hex: &str, h: u64, body_text: &str) -> Option<String> {
@@ -475,6 +516,7 @@ impl SessionLane {
             last_in: 0,
             next_out: 1,
             active: false,
+            generation: LANE_GENERATION,
         };
         let offer = SessionOffer {
             id: lane.id.clone(),
@@ -483,6 +525,11 @@ impl SessionLane {
             ask: ask.to_string(),
         };
         (lane, offer)
+    }
+
+    /// See `LANE_GENERATION`.
+    pub fn is_proven(&self) -> bool {
+        self.generation == LANE_GENERATION
     }
 
     fn key_bytes(&self) -> Option<[u8; 32]> {
