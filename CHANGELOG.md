@@ -11,7 +11,7 @@ the `scrub` check (`tools/scrub.sh`) now holds that rule on every pull request.
 A session acts and is served as an identity once a signed message of that identity's key has verified on it, on both transports. No requirement moves: the lock moves this crate's own line alone. No migration.
 
 - **One rule for a session.** On polling and on the WebSocket, a session acts as an identity, and is served as one, once a signed message of that identity's key (or a session attach the identity's hub has verified) has verified on it. Until then nothing is forwarded to a hub, joined, stored or charged for it, no presence is told, and no live message is sent to it.
-- **A plain event is refused on polling as on the WebSocket:** an event not carried in a signed `authMessage` is dropped and nothing is sent back.
+- **A plain event acts for no identity, on polling as on the WebSocket:** an event not carried in a signed `authMessage` is acted on for no identity; a session attach and a session message over polling are answered as before.
 - **A client that signs its events** meets what it met before, on either transport: the same handshake, events, acknowledgments and order.
 
 ## [0.8.13] - 2026-12-25

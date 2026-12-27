@@ -93,7 +93,7 @@ fn the_worker_s_attach_and_entry_exits_leave_their_line() {
         .expect("an attach over polling");
     let arm = &ev[attach..];
     for end in [
-        "polling_attach_end(&[])",
+        "polling_attach_end(&answer_lane_event(",
         "AttachEnd::Dropped(\"polling-unauthenticated\")",
     ] {
         assert!(arm.contains(end), "the attach's end `{end}`");

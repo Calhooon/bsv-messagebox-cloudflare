@@ -61,7 +61,8 @@ WS Upgrade   → lib.rs (/ws) → BRC-31 auth on upgrade
              │      ├─ authMessage events    → engineio::auth (BRC-103 in Worker);
              │      │    joinRoom/sendMessage in a signed General
              │      │                        → MessageHub /internal/socketio-event
-             │      └─ any plain event       → dropped, as on the WebSocket
+             │      └─ any plain event       → acts for no identity, as on the WebSocket
+             │           (sessionAttach/sessionMessage: answered messageFailed)
              │      State stored in KV (AUTH_SESSIONS, sio: prefix).
              └─ WS upgrade (transport=websocket)
                     → EngineIoSession DO (per-sid)

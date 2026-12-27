@@ -19,7 +19,7 @@
 //!   * Socket.IO `2` EVENT — including `authMessage` (handshake in the
 //!     Worker, round handoff and General selection in the sid DO) and the events its signed
 //!     Generals carry, like `joinRoom` / `sendMessage` (forwarded to `MessageHub` via the
-//!     existing `/internal/socketio-event` endpoint). A plain event is dropped.
+//!     existing `/internal/socketio-event` endpoint). A plain event acts for no identity.
 //!   * Polling-GET long-poll on the KV queue.
 //!
 //! The per-sid `EngineIoSession` DO persists completed auth rounds before
@@ -505,15 +505,18 @@ async fn handle_socketio_event(
         return;
     }
 
-    // Every event is carried in a signed `authMessage`. A plain event is
-    // dropped and nothing is sent back, whatever the session's state, as
+    // Every event that acts is carried in a signed `authMessage`. A plain event
+    // is acted on for no identity, whatever the session's state, as
     // `EngineIoSession::dispatch_socketio` drops one on the WebSocket.
     //
-    // message box #44: the attach is answered only on the WebSocket; one that
-    // rides polling is dropped here like any plain event, with its line.
+    // The session lane's two events are served on the WebSocket alone. Over
+    // polling, after a handshake, each is answered `messageFailed` on the
+    // sender's own session (`answer_lane_event`); before one, nothing is sent.
+    // message box #44: the attach's line names what was enqueued.
     if event_name == crate::session_lane::ATTACH_EVENT {
-        let end = if load_auth_state(kv, sid).await.is_authenticated() {
-            polling_attach_end(&[])
+        let auth = load_auth_state(kv, sid).await;
+        let end = if auth.is_authenticated() {
+            polling_attach_end(&answer_lane_event(env, kv, sid, &auth, &event_name).await)
         } else {
             AttachEnd::Dropped("polling-unauthenticated")
         };
@@ -523,11 +526,58 @@ async fn handle_socketio_event(
         write_line(level, &line);
         return;
     }
+    if event_name == crate::session_lane::INBOUND_EVENT {
+        let auth = load_auth_state(kv, sid).await;
+        if auth.is_authenticated() {
+            answer_lane_event(env, kv, sid, &auth, &event_name).await;
+            return;
+        }
+    }
     console_log!("SIOW: raw EVENT '{event_name}' sid={sid} — dropping (use authMessage)");
 }
 
+/// The answer to a session attach or a session message over polling: the event
+/// and the body the hub gives an event it does not serve. PURE.
+fn lane_event_answer(event_name: &str) -> (&'static str, Value) {
+    (
+        "messageFailed",
+        json!({ "reason": format!("unknown event: {event_name}") }),
+    )
+}
+
+/// Answer a session attach or a session message over polling on the sender's
+/// own session; the names enqueued. The reply is all there is: it acts for no
+/// identity, and no hub hears of it.
+async fn answer_lane_event(
+    env: &Env,
+    kv: &KvStore,
+    sid: &str,
+    auth: &SessionAuthState,
+    event_name: &str,
+) -> Vec<String> {
+    let (name, body) = lane_event_answer(event_name);
+    let general = env
+        .secret("SERVER_PRIVATE_KEY")
+        .map_err(|e| e.to_string())
+        .and_then(|key| make_wallet(&key.to_string()))
+        .and_then(|wallet| {
+            build_outbound_general(encode_event_payload(name, &body), auth, &wallet)
+        });
+    match general {
+        Ok(general) => {
+            let frame = encode_outbound_authmessage(&general);
+            append_to_queue(kv, sid, frame, sio_ttl(env)).await;
+            vec![name.to_string()]
+        }
+        Err(e) => {
+            console_log!("SIOW: build General '{name}' sid={sid}: {e}");
+            Vec::new()
+        }
+    }
+}
+
 /// The end of an attach on polling after a handshake, named by what was enqueued
-/// for the client (message box #44): nothing is. PURE.
+/// for the client (message box #44). PURE.
 fn polling_attach_end(enqueued: &[String]) -> AttachEnd {
     match enqueued.first() {
         None => AttachEnd::Dropped("polling-authenticated.nothing-enqueued"),
@@ -812,6 +862,19 @@ mod entry_line_witness {
             "{}",
             late[0].1
         );
+    }
+
+    #[test]
+    fn a_session_attach_and_a_session_message_over_polling_are_answered_as_before() {
+        for event in ["sessionAttach", "sessionMessage"] {
+            assert_eq!(
+                lane_event_answer(event),
+                (
+                    "messageFailed",
+                    json!({ "reason": format!("unknown event: {event}") })
+                )
+            );
+        }
     }
 
     #[test]

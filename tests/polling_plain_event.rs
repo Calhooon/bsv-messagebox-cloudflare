@@ -123,3 +123,58 @@ fn on_polling_presence_is_told_by_a_signed_event_alone() {
     let worker = src("socketio_worker.rs");
     assert!(!worker.contains("socketio-unregister"));
 }
+
+/// The two events of the session lane, served on the WebSocket alone: over
+/// polling, after a handshake, each is answered `messageFailed` with the hub's
+/// own words for an event it does not serve, and the answer is a reply on the
+/// sender's own session, acting for no identity. (The body is held by value in
+/// `socketio_worker::entry_line_witness`.)
+#[test]
+fn over_polling_a_session_attach_and_a_session_message_are_answered_as_before() {
+    let worker = src("socketio_worker.rs");
+    let polling = plain_event_branch(&worker);
+    let answered = "answer_lane_event(env, kv, sid, &auth, &event_name).await";
+    assert_eq!(polling.matches(answered).count(), 2);
+    assert_eq!(
+        worker.matches("answer_lane_event(").count(),
+        3,
+        "the two events alone, and the fn"
+    );
+    for event in ["ATTACH_EVENT", "INBOUND_EVENT"] {
+        let arm = body(
+            polling,
+            &format!("if event_name == crate::session_lane::{event} {{"),
+            "\n    }\n",
+        );
+        let gate = arm.find("auth.is_authenticated()").expect("a handshake");
+        let answer = arm.find(answered).expect("the answer");
+        assert!(gate < answer, "{event}: answered after a handshake alone");
+    }
+
+    let hub = src("message_hub.rs");
+    let unserved = &hub[hub
+        .find("MessageHub: socketio-event: unknown event")
+        .expect("the hub's answer to an event it does not serve")..];
+    let unserved = &unserved[..unserved.find(")]").expect("its end")];
+    let value = body(&worker, "fn lane_event_answer(", "\n}\n");
+    for text in [unserved, value] {
+        assert!(text.contains("\"messageFailed\""));
+        assert!(text.contains("format!(\"unknown event: {"));
+    }
+
+    let answer = body(&worker, "async fn answer_lane_event(", "\n}\n");
+    assert!(answer.contains("append_to_queue(kv, sid, frame, sio_ttl(env)).await;"));
+    for act in [
+        "forward_",
+        "register_",
+        "hub_namespace",
+        "durable_object",
+        "identity_key",
+        "save_",
+        "touch_session(",
+        "mark_",
+        ".fetch",
+    ] {
+        assert!(!answer.contains(act), "the answer makes no `{act}`");
+    }
+}
