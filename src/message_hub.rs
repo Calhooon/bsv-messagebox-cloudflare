@@ -320,7 +320,7 @@ const PRESENCE_IDLE_WINDOW_MS: u64 = SOCKETIO_SUB_LEASE_MS;
 /// (`<66-hex-identity>-<suffix>`), or `None` when the shape doesn't
 /// match. Mirrors `validate_room_owned`'s ownership model without
 /// needing the identity in hand.
-fn room_identity(room_id: &str) -> Option<&str> {
+pub(crate) fn room_identity(room_id: &str) -> Option<&str> {
     let (id, _) = room_id.split_once('-')?;
     (id.len() == 66 && id.chars().all(|c| c.is_ascii_hexdigit())).then_some(id)
 }
@@ -603,6 +603,27 @@ fn is_tombstone(status: u16, body: &Value) -> bool {
     status == 200
         && body.get("delivered").and_then(Value::as_u64) == Some(0)
         && body.get("reason").and_then(Value::as_str) == Some("no session")
+}
+
+/// The session's answer to a push for another identity than the one it has
+/// verified. An entry so answered is no registration of this hub's identity.
+pub(crate) const PUSH_ANOTHER_IDENTITY: &str = "another identity";
+
+fn is_another_identity(status: u16, body: &Value) -> bool {
+    status == 200 && body.get("reason").and_then(Value::as_str) == Some(PUSH_ANOTHER_IDENTITY)
+}
+
+/// One presence event to one session: whether it was handed over. An entry
+/// whose session has verified another identity is dropped.
+async fn push_presence<L: SocketIoLeg>(leg: &L, sid: &str, payload: &str) -> bool {
+    match leg.broadcast(sid, payload).await {
+        Ok((status, body)) if is_another_identity(status, &body) => {
+            leg.delete(sid).await;
+            false
+        }
+        Ok(_) => true,
+        Err(_) => false,
+    }
 }
 
 /// The hub's socket.io leg behind a seam (0.6.2): the registry (this hub's
@@ -912,6 +933,13 @@ async fn fan_out_socketio<L: SocketIoLeg>(
                     // next push does not pay its wake.
                     leg.log(format!(
                         "TRACE_PHD broadcast.hub.socketio_tombstone sid={sid} msgId={message_id}"
+                    ));
+                    leg.delete(sid).await;
+                } else if is_another_identity(status, &body) {
+                    // The session has verified another identity: this hub's
+                    // entry for it goes, and nothing is told of it.
+                    leg.log(format!(
+                        "TRACE_PHD broadcast.hub.socketio_another_identity sid={sid} msgId={message_id}"
                     ));
                     leg.delete(sid).await;
                 } else if body.get("delivered").and_then(Value::as_u64).unwrap_or(0) > 0
@@ -2861,36 +2889,18 @@ impl MessageHub {
         // sendMessage (the event name is room-suffixed, so client-side
         // subscription filters; see the race note in handle_internal_push).
         let entries = self.list_socketio_subscribers().await;
-        if !entries.is_empty() {
-            if let Ok(ns) = self.env.durable_object("ENGINEIO_SESSION") {
-                for entry in entries {
-                    let Ok(stub) = ns.id_from_name(&entry.sid).and_then(|id| id.get_stub()) else {
-                        continue;
-                    };
-                    let payload = json!({
-                        "roomId": body.room_id,
-                        "sender": body.leaver,
-                        "messageId": format!("peer-left-{}", Date::now().as_millis()),
-                        "body": {},
-                        "event": "peerLeft",
-                    })
-                    .to_string();
-                    let headers = Headers::new();
-                    let _ = headers.set("content-type", "application/json");
-                    let mut init = RequestInit::new();
-                    init.with_method(Method::Post)
-                        .with_headers(headers)
-                        .with_body(Some(payload.into()));
-                    let Ok(req) = Request::new_with_init(
-                        "https://do.local/internal/socketio-broadcast",
-                        &init,
-                    ) else {
-                        continue;
-                    };
-                    if stub.fetch_with_request(req).await.is_ok() {
-                        delivered += 1;
-                    }
-                }
+        let leg = self.socketio_leg();
+        for entry in entries {
+            let payload = json!({
+                "roomId": body.room_id,
+                "sender": body.leaver,
+                "messageId": format!("peer-left-{}", Date::now().as_millis()),
+                "body": {},
+                "event": "peerLeft",
+            })
+            .to_string();
+            if push_presence(&leg, &entry.sid, &payload).await {
+                delivered += 1;
             }
         }
         if delivered == 0 {
@@ -3212,36 +3222,18 @@ impl MessageHub {
             }
         }
         let entries = self.list_socketio_subscribers().await;
-        if !entries.is_empty() {
-            if let Ok(ns) = self.env.durable_object("ENGINEIO_SESSION") {
-                for entry in entries {
-                    let Ok(stub) = ns.id_from_name(&entry.sid).and_then(|id| id.get_stub()) else {
-                        continue;
-                    };
-                    let payload = json!({
-                        "roomId": body.room_id,
-                        "sender": body.joiner,
-                        "messageId": format!("peer-joined-{}", Date::now().as_millis()),
-                        "body": {},
-                        "event": "peerJoined",
-                    })
-                    .to_string();
-                    let headers = Headers::new();
-                    let _ = headers.set("content-type", "application/json");
-                    let mut init = RequestInit::new();
-                    init.with_method(Method::Post)
-                        .with_headers(headers)
-                        .with_body(Some(payload.into()));
-                    let Ok(req) = Request::new_with_init(
-                        "https://do.local/internal/socketio-broadcast",
-                        &init,
-                    ) else {
-                        continue;
-                    };
-                    if stub.fetch_with_request(req).await.is_ok() {
-                        delivered += 1;
-                    }
-                }
+        let leg = self.socketio_leg();
+        for entry in entries {
+            let payload = json!({
+                "roomId": body.room_id,
+                "sender": body.joiner,
+                "messageId": format!("peer-joined-{}", Date::now().as_millis()),
+                "body": {},
+                "event": "peerJoined",
+            })
+            .to_string();
+            if push_presence(&leg, &entry.sid, &payload).await {
+                delivered += 1;
             }
         }
         if delivered == 0 {
@@ -6029,6 +6021,8 @@ mod decouple_hub_tests {
         NoSession,
         /// 200 `{"delivered": 0, "reason": "unauthenticated"}`.
         Unauthenticated,
+        /// 200 `{"delivered": 0, "reason": "another identity"}`.
+        AnotherIdentity,
     }
 
     /// A stub leg on a virtual clock: a timer asked for `ms` at virtual time
@@ -6133,6 +6127,10 @@ mod decouple_hub_tests {
                 Reply::Unauthenticated => {
                     Ok((200, json!({ "delivered": 0, "reason": "unauthenticated" })))
                 }
+                Reply::AnotherIdentity => Ok((
+                    200,
+                    json!({ "delivered": 0, "reason": PUSH_ANOTHER_IDENTITY }),
+                )),
             }
         }
 
@@ -6253,6 +6251,30 @@ mod decouple_hub_tests {
             500,
             &json!({ "delivered": 0, "reason": "no session" })
         ));
+    }
+
+    /// A registration is served while its session has verified this hub's
+    /// identity: one answered for another is dropped, by a live message and by
+    /// a presence event alike, and the event was handed to nobody by it.
+    #[test]
+    fn a_registration_of_a_session_that_verified_another_identity_is_dropped() {
+        let lease = Some(SOCKETIO_SUB_LEASE_MS);
+        let entries = [
+            ("other", Reply::AnotherIdentity, lease),
+            ("shaking", Reply::Unauthenticated, lease),
+            ("own", Reply::Delivered, lease),
+        ];
+        let leg = StubLeg::new(&entries);
+        push(&leg);
+        assert!(!leg.has("other"));
+        assert!(leg.has("shaking") && leg.has("own"));
+
+        let leg = StubLeg::new(&entries);
+        assert!(!block_on(push_presence(&leg, "other", "{}")));
+        assert!(block_on(push_presence(&leg, "shaking", "{}")));
+        assert!(block_on(push_presence(&leg, "own", "{}")));
+        assert!(!leg.has("other"));
+        assert!(leg.has("shaking") && leg.has("own"));
     }
 
     // Pin (iii), behaviour: an entry past its lease is skipped and deleted by

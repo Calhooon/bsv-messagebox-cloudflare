@@ -170,6 +170,16 @@ pub fn verified_session<'a>(
     }
 }
 
+/// THE IDENTITY a session has verified, or `None`. Everything a session does,
+/// and everything it is served, is as this identity: a lane, a room, a push
+/// and a registration are compared with it, by value, where they are used.
+pub fn verified_identity<'a>(
+    auth: &'a SessionAuthState,
+    verified_round: Option<&str>,
+) -> Option<&'a str> {
+    verified_session(auth, verified_round)?.verified_identity_key()
+}
+
 /// The round one auth message verified on: the selected one when the message
 /// was a signed General that verified, none for any other outcome.
 pub fn round_verified(outcome: &AuthOutcome, current: &SessionAuthState) -> Option<String> {
@@ -280,12 +290,22 @@ pub async fn handle_auth_message(
     }
 }
 
+/// No session verifies as the relay's own identity: a handshake that names it
+/// is refused, and so is a signed message under it on any round.
+fn not_the_relay(named: &PublicKey, relay: &PublicKey) -> Result<(), String> {
+    if named.to_hex() == relay.to_hex() {
+        return Err("the relay's own identity is no session's".into());
+    }
+    Ok(())
+}
+
 /// Server-side `process_initial_request`. Mirrors
 /// `bsv_rs::auth::Peer::process_initial_request` and the middleware's
 /// `handle_initial_request` byte-for-byte so the InitialResponse we
 /// emit on the wire is indistinguishable from what `Peer` would send.
 async fn process_initial_request(msg: &AuthMessage, wallet: &ProtoWallet) -> Result<Value, String> {
     let my_identity = wallet_identity_key(wallet)?;
+    not_the_relay(&msg.identity_key, &my_identity)?;
 
     // Server session nonce (counterparty=Self, matching middleware).
     let session_nonce = create_nonce(wallet, None, ORIGINATOR)
@@ -425,6 +445,8 @@ fn process_general(
             "identity key mismatch: session={peer_identity_key}, msg={sender_hex}"
         ));
     }
+
+    not_the_relay(&msg.identity_key, &wallet_identity_key(wallet)?)?;
 
     let signature = msg
         .signature
