@@ -6,6 +6,12 @@ tag publishes the release. Before 0.5.5 releases were cut from a private canonic
 repository with a release script that scrubbed every Cloudflare resource identifier;
 the `scrub` check (`tools/scrub.sh`) now holds that rule on every pull request.
 
+## [0.8.15] - 2026-12-28
+
+A hardening. No requirement moves: the lock moves this crate's own line alone. No migration.
+
+- The fee door refuses a payment whose bundle carries a transaction of the node's confiscation form.
+
 ## [0.8.14] - 2026-12-27
 
 A session acts and is served as an identity once a signed message of that identity's key has verified on it, on both transports. No requirement moves: the lock moves this crate's own line alone. No migration.

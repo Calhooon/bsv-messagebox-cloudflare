@@ -2352,6 +2352,123 @@ fn a_retired_message_lets_go_of_its_object_and_a_fee_still_owed_keeps_it() {
 // scripts run and read from rest in slices, as an upload is.
 
 /// What the spooled door came to: the verdict, the key, the pending phases.
+/// A fee payment whose bundle carries a transaction of the node's confiscation
+/// form with no proof, the payment itself or its ancestor: 400
+/// `ERR_INVALID_PAYMENT`, inline and uploaded, with nothing put at rest, handed
+/// to the wallet, announced, owed or listed.
+#[test]
+fn a_fee_payment_whose_bundle_carries_a_confiscation_form_is_refused_and_nothing_is_kept() {
+    /// One input spending `prev:vout`, and `outputs`.
+    fn tx_to(prev: &[u8; 32], vout: u32, outputs: &[(u64, &[u8])]) -> Vec<u8> {
+        let mut t = 1u32.to_le_bytes().to_vec();
+        t.push(1);
+        t.extend_from_slice(prev);
+        t.extend_from_slice(&vout.to_le_bytes());
+        t.push(0);
+        t.extend_from_slice(&u32::MAX.to_le_bytes());
+        t.push(outputs.len() as u8);
+        for (satoshis, script) in outputs {
+            t.extend_from_slice(&satoshis.to_le_bytes());
+            t.push(script.len() as u8);
+            t.extend_from_slice(script);
+        }
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t
+    }
+    let form: &[u8] = &[0x00, 0x6a, 0x04, 0x63, 0x66, 0x74, 0x78];
+    let paid = support::server_script();
+    // A payment of two links up to its transaction count: the prefix and the
+    // version (40), the BUMP count and the BUMP (1 + 41); then its oldest link,
+    // the proven one, behind two format bytes.
+    let honest = chain_atomic_beef(2, 0);
+    let oldest = &honest.beef[honest.starts[0]..honest.starts[1] - 1];
+    let parent = support::hash(oldest);
+    for value in [0, 1, 400] {
+        let itself = tx_to(&parent, 0, &[(value, form), (FEE, &paid)]);
+        let ancestor = tx_to(&parent, 0, &[(value, form), (500, support::SPENT)]);
+        let after = tx_to(&support::hash(&ancestor), 1, &[(FEE, &paid)]);
+        for (paid_at, txs) in [(1, vec![itself]), (0, vec![ancestor, after])] {
+            let mut beef = honest.beef[..82].to_vec();
+            beef[4..36].copy_from_slice(&support::hash(txs.last().unwrap()));
+            beef.push(1 + txs.len() as u8);
+            beef.extend_from_slice(&[1, 0]);
+            beef.extend_from_slice(oldest);
+            for raw in &txs {
+                beef.push(0);
+                beef.extend_from_slice(raw);
+            }
+            let mut output = delivery_output();
+            output["outputIndex"] = json!(paid_at);
+            let tx = json!(beef);
+            let clock = || 0u64;
+            let slices = Slices {
+                time: Slice {
+                    clock: &clock,
+                    millis: VERIFY_SLICE_MILLIS,
+                },
+                lookups: usize::MAX,
+                inputs: u64::MAX,
+                weight: u64::MAX,
+                work_units: rust_message_box::beef_door::work_units_per_input(),
+            };
+            let world = World::new();
+            let headers = headers(&honest);
+            let (inline, key) = block_on(judge_delivery_inline_at_rest(
+                &world.blobs,
+                &tx,
+                &output,
+                FEE,
+                &sender(),
+                &wallet(SERVER_KEY),
+                Some(&headers),
+                &slices,
+                &relay(),
+                None,
+            ));
+            assert_eq!(key, None);
+            assert!(world.blobs.objects.borrow().is_empty(), "nothing at rest");
+            assert_eq!(world.blobs.spools.get(), 0);
+            let in_the_request = block_on(judge_delivery_output(
+                &tx,
+                &output,
+                FEE,
+                &sender(),
+                &wallet(SERVER_KEY),
+                Some(&headers),
+            ));
+            world
+                .blobs
+                .objects
+                .borrow_mut()
+                .insert(UPLOADED.to_string(), (beef, "sent".to_string()));
+            let uploaded = block_on(judge_delivery_at_rest(
+                &world.blobs,
+                UPLOADED,
+                &output,
+                FEE,
+                &sender(),
+                &wallet(SERVER_KEY),
+                Some(&headers),
+                &slices,
+            ));
+            for judged in [inline, in_the_request, uploaded] {
+                let Err((body, status)) = judged else {
+                    panic!("the payment was taken, value {value}");
+                };
+                assert_eq!(
+                    (status, &body["code"]),
+                    (400, &json!("ERR_INVALID_PAYMENT"))
+                );
+                let why = body["description"].as_str().unwrap();
+                assert!(why.contains("confiscation form"), "{why}");
+            }
+            assert!(world.blobs.states.borrow().is_empty(), "no state is kept");
+            assert_eq!(headers.asked.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert!(world.listed().is_empty());
+        }
+    }
+}
+
 type Spooled = (Result<Judged, (Value, u16)>, Option<String>, Vec<String>);
 
 /// The door on an inline `tx` through the spool, every request sent again

@@ -80,7 +80,7 @@ use bsv_middleware_rs::{
 // whole payment the door never holds (bsv-low #591 H1).
 use bsv_rs::primitives::hash::Sha256;
 use bsv_rs::primitives::sha256d;
-use bsv_rs::transaction::beef_stream::{display_hex, Hash32, SpendRefusal, Step};
+use bsv_rs::transaction::beef_stream::{display_hex, Hash32, SpendRefusal, Step, TxBody};
 use bsv_rs::transaction::{
     BeefDecoder, Element, Headers, Progress, StreamVerifier, Timed, Verdict,
 };
@@ -392,6 +392,8 @@ struct Whole {
     roots: Vec<(u64, Hash32)>,
     /// The transaction written last.
     tip: Option<Tip>,
+    /// The first transaction of the node's confiscation form with no proof.
+    confiscation: Option<Hash32>,
 }
 
 /// What one reading came to.
@@ -423,6 +425,8 @@ struct Outline {
     proven: HashMap<Hash32, u64>,
     /// The last raw transaction: its txid and the offset of its leading byte.
     last: Option<(Hash32, u64)>,
+    /// The first transaction of the node's confiscation form with no proof.
+    confiscation: Option<Hash32>,
 }
 
 impl Outline {
@@ -446,7 +450,17 @@ impl Outline {
                     }
                     self.bumps += 1;
                 }
-                Element::Tx { offset, txid, .. } => self.last = Some((txid, offset)),
+                Element::Tx {
+                    offset,
+                    txid,
+                    bump_index,
+                    body,
+                } => {
+                    self.last = Some((txid, offset));
+                    if unproven_confiscation(bump_index, &body) {
+                        self.confiscation.get_or_insert(txid);
+                    }
+                }
                 Element::TxidOnly { .. } => {}
             }
         }
@@ -591,6 +605,7 @@ async fn read(
                     subject,
                     roots,
                     tip: outline.tip()?,
+                    confiscation: outline.confiscation,
                 }));
             }
             Ok(Timed::Progress(Progress::Verdict(refused))) => {
@@ -772,6 +787,32 @@ fn refusal_word(refused: Verdict) -> DoorVerdict {
 
 fn malformed(what: impl Into<String>) -> PaymentVerdict {
     PaymentVerdict::Unverifiable(UnverifiableReason::MalformedTransaction(what.into()))
+}
+
+/// The front of the node's confiscation form: a transaction whose first output's
+/// script starts with these bytes, whatever that output's value.
+const CONFISCATION_FORM: [u8; 7] = [0x00, 0x6a, 0x04, b'c', b'f', b't', b'x'];
+
+/// Whether a transaction with no proof is of the node's confiscation form.
+///
+/// A transaction whose first output is of the node's confiscation form is valid
+/// only when a node holds it on its list. This door holds no such list and
+/// refuses a payment whose bundle carries one.
+fn unproven_confiscation(bump_index: Option<u64>, body: &TxBody) -> bool {
+    bump_index.is_none()
+        && body
+            .outputs
+            .first()
+            .is_some_and(|first| body.raw[first.script.clone()].starts_with(&CONFISCATION_FORM))
+}
+
+/// The refusal of a payment whose bundle carries `txid`, a transaction of the
+/// node's confiscation form with no proof.
+fn confiscation_word(txid: &Hash32) -> PaymentVerdict {
+    malformed(format!(
+        "the first output of transaction {} is of the node's confiscation form, valid only when a node holds it on its list, and this door holds no such list",
+        display_hex(txid)
+    ))
 }
 
 /// The subject of a reading: the transaction written last, the offset of its
@@ -1034,11 +1075,17 @@ fn proof_handed(tip: &Tip, raw: &[u8]) -> Option<u64> {
 /// in its sort, the subject last (`Beef.ts:385-388`, `:1390`). The refusal
 /// goes when the door finds the subject by its txid, as the readers of both
 /// libraries do.
+///
+/// Before the output, a bundle that carries a transaction of the node's
+/// confiscation form with no proof is refused (`confiscation_word`).
 async fn paid_by<'o>(
     whole: &Whole,
     terms: &Terms<'_>,
     open: impl AsyncFn(u64) -> Result<Box<dyn Chunks + 'o>, DoorError>,
 ) -> Result<Result<(Hash32, u64), PaymentVerdict>, DoorError> {
+    if let Some(txid) = &whole.confiscation {
+        return Ok(Err(confiscation_word(txid)));
+    }
     let Some(tip) = &whole.tip else {
         return Ok(Err(PaymentVerdict::Unverifiable(
             UnverifiableReason::NoTransaction,
@@ -3345,6 +3392,170 @@ pub(crate) mod tests {
         }
         // Each reading after each of its seven elements, and two at the roots.
         assert_eq!(points.len(), 2 * 7 + 2, "{points:?}");
+    }
+
+    // ---- the node's confiscation form ----
+
+    /// A first output's script of the node's confiscation form.
+    const CONFISCATING: &[u8] = &[0x00, 0x6a, 0x04, 0x63, 0x66, 0x74, 0x78, 0x51];
+
+    /// One input spending `prev:vout`, and `outputs`.
+    fn raw_tx_to(prev: &Hash32, vout: u32, outputs: &[(u64, &[u8])]) -> Vec<u8> {
+        let mut t = 1u32.to_le_bytes().to_vec();
+        t.push(1);
+        t.extend_from_slice(prev);
+        t.extend_from_slice(&vout.to_le_bytes());
+        t.push(0);
+        t.extend_from_slice(&u32::MAX.to_le_bytes());
+        varint(outputs.len() as u64, &mut t);
+        for (satoshis, script) in outputs {
+            t.extend_from_slice(&satoshis.to_le_bytes());
+            varint(script.len() as u64, &mut t);
+            t.extend_from_slice(script);
+        }
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t
+    }
+
+    /// `txs`, the first proven at `HEIGHT`, as an Atomic BEEF V2 and as a V1
+    /// (whose proof flag follows the transaction).
+    fn both_versions(txs: &[Vec<u8>]) -> [Vec<u8>; 2] {
+        let proven = txid(&txs[0]);
+        let entries: Vec<_> = txs
+            .iter()
+            .enumerate()
+            .map(|(i, raw)| ((i == 0).then_some(0), raw.clone()))
+            .collect();
+        let v2 = beef(&[(HEIGHT, proven)], &entries, txs.last().map(|t| txid(t)));
+        let mut v1 = beef(&[(HEIGHT, proven)], &[], None);
+        v1[..4].copy_from_slice(&0xEFBE_0001u32.to_le_bytes());
+        v1.pop(); // the count of no transaction
+        varint(txs.len() as u64, &mut v1);
+        for (i, raw) in txs.iter().enumerate() {
+            v1.extend_from_slice(raw);
+            v1.extend_from_slice(if i == 0 { &[1, 0][..] } else { &[0] });
+        }
+        [v2, v1]
+    }
+
+    /// The bundle's verdict, the same by every way in: inline in the three
+    /// shapes, and at rest in one request and in as many as slices of no time
+    /// take, whatever the size of a chunk.
+    async fn by_every_way_in(bytes: &[u8], paid_at: u32, headers: &Roots) -> PaymentVerdict {
+        let terms = Terms {
+            output_index: paid_at,
+            ..terms()
+        };
+        let mut words = Vec::new();
+        for tx in shapes(bytes) {
+            let carrier = Carrier::of(&tx).unwrap();
+            let verdict = verify_inline(&carrier, &terms, Some(headers)).await;
+            words.push(verdict.unwrap().word);
+        }
+        let clock = || 0u64;
+        for (chunk, millis) in [(1_000, u64::MAX), (1_000, 0), (40, 0), (7, 0), (1, 0)] {
+            let store = MemStore::with(KEY, bytes);
+            store.chunk.set(chunk);
+            let slices = Slices {
+                time: Slice {
+                    clock: &clock,
+                    millis,
+                },
+                lookups: usize::MAX,
+                inputs: u64::MAX,
+                weight: u64::MAX,
+                work_units: work_units_per_input(),
+            };
+            let mut requests = 0;
+            words.push(loop {
+                requests += 1;
+                assert!(requests < 100, "the requests end");
+                match verify_at_rest(&store, KEY, &terms, Some(headers), &slices).await {
+                    Ok(AtRest::Pending(_)) => {}
+                    answer => break word(answer.unwrap()),
+                }
+            });
+            assert_eq!(store.state(KEY), None, "a verdict leaves no state");
+        }
+        assert!(words.iter().all(|w| *w == words[0]), "{words:?}");
+        words.remove(0)
+    }
+
+    /// The payment itself, or an ancestor with no proof, whatever the value of
+    /// its first output: refused before the output is judged and before any
+    /// root is asked. A box that owes no fee reads the structure alone.
+    #[tokio::test]
+    async fn a_fee_payment_whose_bundle_carries_a_confiscation_form_is_refused() {
+        let parent = raw_tx(&[0x11; 32], 1_000, SPENT);
+        let headers = Roots::of(&[(HEIGHT, txid(&parent))]);
+        for value in [0, 1, 400] {
+            let itself = raw_tx_to(&txid(&parent), 0, &[(value, CONFISCATING), (FEE, PAID)]);
+            let ancestor = raw_tx_to(&txid(&parent), 0, &[(value, CONFISCATING), (500, SPENT)]);
+            let after = raw_tx_to(&txid(&ancestor), 1, &[(FEE, PAID)]);
+            for (of_the_form, paid_at, txs) in [
+                (txid(&itself), 1, vec![parent.clone(), itself.clone()]),
+                (txid(&ancestor), 0, vec![parent.clone(), ancestor, after]),
+            ] {
+                for bytes in both_versions(&txs) {
+                    let word = by_every_way_in(&bytes, paid_at, &headers).await;
+                    assert_eq!(word, confiscation_word(&of_the_form), "value {value}");
+                    let tx = json!(bytes);
+                    let carrier = Carrier::of(&tx).unwrap();
+                    let terms = Terms {
+                        output_index: paid_at,
+                        ..terms()
+                    };
+                    let refused = judge_output_inline(&carrier, &terms).await.unwrap();
+                    assert_eq!(refused, Some(word.into()), "before its scripts");
+                    assert_eq!(structure_inline(&carrier).await, Ok(None));
+                }
+            }
+        }
+        assert!(headers.asked().is_empty(), "no root was asked");
+    }
+
+    /// A transaction of the form that carries a proof is not refused for it:
+    /// an ancestor, and the payment itself.
+    #[tokio::test]
+    async fn a_proven_transaction_of_the_confiscation_form_is_not_refused_for_it() {
+        let paid = PaymentVerdict::Verified { satoshis: FEE };
+        for value in [0, 1, 400] {
+            let ancestor = raw_tx_to(&[0x11; 32], 0, &[(value, CONFISCATING), (500, SPENT)]);
+            let after = raw_tx_to(&txid(&ancestor), 1, &[(FEE, PAID)]);
+            let itself = raw_tx_to(&[0x11; 32], 0, &[(value, CONFISCATING), (FEE, PAID)]);
+            for (paid_at, txs) in [(0, vec![ancestor, after]), (1, vec![itself])] {
+                let headers = Roots::of(&[(HEIGHT, txid(&txs[0]))]);
+                for bytes in both_versions(&txs) {
+                    assert_eq!(by_every_way_in(&bytes, paid_at, &headers).await, paid);
+                }
+            }
+        }
+    }
+
+    /// The form is the first output's, at its script's front and whole: a
+    /// payment with the bytes anywhere else is taken as before.
+    #[tokio::test]
+    async fn a_fee_payment_near_the_confiscation_form_is_taken() {
+        let parent = raw_tx(&[0x11; 32], 1_000, SPENT);
+        let headers = Roots::of(&[(HEIGHT, txid(&parent))]);
+        let mut behind = vec![0x51];
+        behind.extend_from_slice(CONFISCATING);
+        let mut another = CONFISCATING.to_vec();
+        another[6] ^= 1;
+        for (paid_at, outputs) in [
+            (0, [(FEE, PAID), (0, CONFISCATING)]),
+            (1, [(0, &CONFISCATING[..6]), (FEE, PAID)]),
+            (1, [(0, &behind[..]), (FEE, PAID)]),
+            (1, [(0, &another[..]), (FEE, PAID)]),
+        ] {
+            let payment = raw_tx_to(&txid(&parent), 0, &outputs);
+            for bytes in both_versions(&[parent.clone(), payment]) {
+                assert_eq!(
+                    by_every_way_in(&bytes, paid_at, &headers).await,
+                    PaymentVerdict::Verified { satoshis: FEE }
+                );
+            }
+        }
     }
 
     #[tokio::test]
