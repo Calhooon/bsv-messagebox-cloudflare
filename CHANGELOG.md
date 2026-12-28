@@ -6,7 +6,7 @@ tag publishes the release. Before 0.5.5 releases were cut from a private canonic
 repository with a release script that scrubbed every Cloudflare resource identifier;
 the `scrub` check (`tools/scrub.sh`) now holds that rule on every pull request.
 
-## [0.8.15] - 2026-12-27
+## [0.8.15] - 2026-12-28
 
 A hardening. No requirement moves: the lock moves this crate's own line alone. No migration.
 
