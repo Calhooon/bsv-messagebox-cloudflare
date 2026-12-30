@@ -128,20 +128,49 @@ not a wall-clock guarantee.
 
 ## Build and gate
 
+[tools/gate.sh](tools/gate.sh) is the gate: it holds every command a pull
+request must pass and the version of every tool those commands use.
+
 ```sh
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo clippy --target wasm32-unknown-unknown --lib -- -D warnings
-cargo test --no-fail-fast
-cargo build --release --target wasm32-unknown-unknown --lib
+tools/gate.sh           # every step
+tools/gate.sh --list    # the steps
+tools/gate.sh clippy    # one step
 ```
 
-[.github/workflows/ci.yml](.github/workflows/ci.yml) runs exactly these on every
-PR and main push. The full deployment artifact also requires worker-build
-compatible with the Worker SDK in the manifest, and a clang with the
-WebAssembly target for ring's C on wasm32. The payment reader's host witnesses
-are in [src/beef_door.rs](src/beef_door.rs); integration suites are in
-[tests](tests). Live paid tests require a separately authorized environment.
+It needs git, python3 and rustup, with the Rust version named at the top of the
+script, its wasm32 target, rustfmt and Clippy, and a clang with the WebAssembly
+target for ring's C on wasm32. It installs cargo-nextest itself, under the target
+directory.
+
+[.github/workflows/ci.yml](.github/workflows/ci.yml) runs the same steps, one job
+each, on pull requests, on main and on a release tag. A pull request to main that
+changes only documents (the Markdown pages at the root and those of `docs/`, as
+the list `DOCS` in the script names them) builds nothing, and every check still
+reports; every other pull request builds whole. Main's own copy of the script
+decides which files are documents, so a change of that list holds once it is
+merged. `scrub`, which looks for identifiers, keys and tokens, runs on all of
+them.
+
+A default filter leaves no test out, and a failing test is not retried: the gate
+gives nextest an empty configuration in place of `.config/nextest.toml`. A pull
+request that changes one of the gate's own files carries a warning in every check
+that names the files it changes, to be read line by line. Those files are all of
+`tools/`, `.github/`, `.config/` and `.cargo/`, `.gitmodules`, and in any folder
+`.gitattributes` and the settings of rustfmt and Clippy. The sources, the tests,
+the manifests and the lock are not among them: they are always built whole.
+
+The checks of a pull request ran on the base it had then: after its base is
+changed, push to it again before it is merged.
+
+[tools/gate-trial.sh](tools/gate-trial.sh) shows, without a build, what a hosted
+job decides for each kind of change and that a failed command fails its step. It
+needs git and python3, no package, and works only in a folder it makes.
+
+The `wasm32` step builds the library for the Worker's target. The full deployment
+artifact also requires worker-build compatible with the Worker SDK in the
+manifest. The payment reader's host witnesses are in
+[src/beef_door.rs](src/beef_door.rs); integration suites are in [tests](tests).
+Live paid tests require a separately authorized environment.
 
 ## Releases
 

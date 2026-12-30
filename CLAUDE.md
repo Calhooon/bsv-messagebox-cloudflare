@@ -307,19 +307,26 @@ Five tables in `migrations/0001_initial.sql`, plus `fee_internalize` (`0003`: on
 - **FCM**: `send_fcm_notification` runs after the answer (`AfterAnswer`, beside the hub
   pushes, 10 s bound) for the `notifications` box only.
 
-## Quality Gates (YOU enforce these — no CI)
+## Quality Gates
 
-Before closing ANY issue, YOU must run all of these and fix until they pass:
+`tools/gate.sh` is the gate, and the hosted checks run it: each job of
+`.github/workflows/ci.yml` runs the step of its own name. Every command and every
+pinned tool version stands in that script and nowhere else.
 
 ```bash
-cargo fmt --all                                                    # 1. Format
-cargo clippy --target wasm32-unknown-unknown -- -D warnings        # 2. Zero warnings
-cargo check --target wasm32-unknown-unknown                        # 3. Compiles to WASM
-cargo test --lib                                                   # 4. All unit tests pass
-worker-build --release                                             # 5. WASM binary builds
+cargo fmt --all        # format first
+tools/gate.sh          # every step, stopping at the first that fails
+tools/gate.sh test     # one step (tools/gate.sh --list names them)
 ```
 
-If ANY gate fails, you fix it before moving on. No exceptions.
+Before closing any issue, run the gate and fix what fails. Before a deploy, also
+run `worker-build --release`, which the gate does not.
+
+- A test or build that opens a document takes that document off `DOCS` in
+  `tools/gate.sh` in the same pull request.
+- After a change of the script's lists or of the workflow, commit and run
+  `tools/gate-trial.sh`.
+- After a pull request's base is changed, push to it again before it is merged.
 
 ## Testing Strategy
 
