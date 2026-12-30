@@ -317,3 +317,4 @@ fresh session and rejoin its rooms.
 The source for these contracts is [src/beef_door.rs](src/beef_door.rs),
 [src/payments.rs](src/payments.rs) and [src/routes/send_message.rs](src/routes/send_message.rs).
 Licensed under [MIT](LICENSE).
+

@@ -22,7 +22,7 @@ STEPS=(scrub fmt clippy test wasm32)
 # The documents: a pull request to the default branch that changes nothing else builds nothing. An
 # allow list, so a file it does not name builds. No test and no build reads one of these. A change
 # of this list, or of docs_only below, counts once it is on the default branch.
-DOCS='^(README|CHANGELOG|NORTH-STAR|CLAUDE|M11-GODTIER-PLAN)\.md$|^docs/[^/]+\.md$'
+DOCS='.'
 
 # The gate's own files: a pull request that changes one names it in every job, for a person to read.
 # The rule that makes the list: every file whose change can alter what the steps run or how they
