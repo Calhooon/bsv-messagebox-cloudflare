@@ -310,8 +310,9 @@ Five tables in `migrations/0001_initial.sql`, plus `fee_internalize` (`0003`: on
 ## Quality Gates
 
 `tools/gate.sh` is the gate, and the hosted checks run it: each job of
-`.github/workflows/ci.yml` runs the step of its own name. Every command and every
-pinned tool version stands in that script and nowhere else.
+`.github/workflows/ci.yml` runs the step of its own name. Every command of the gate
+stands in that script, with the versions it uses; `release.yml` names the Rust
+version once more, for the publish, so the two move together.
 
 ```bash
 cargo fmt --all        # format first
