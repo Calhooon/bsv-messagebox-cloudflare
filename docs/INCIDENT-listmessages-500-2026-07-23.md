@@ -257,3 +257,4 @@ as terminal and the hand wedged. Fix: ship the patched middleware (`"0.2"→"0.3
 making the touch lazy + best-effort) and give the remaining fatal KV auth ops the
 same bounded transient-retry the D1 read path already has.
 </content>
+
